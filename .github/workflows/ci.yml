@@ -7,12 +7,33 @@ on:
     branches: [main]
 
 jobs:
-  build:
-    runs-on: ubuntu-latest
+  build-and-test:
+    runs-on: ${{ (matrix.os == 'ubuntu-latest' && matrix.python == '3.9') && 'ubuntu-24.04' || matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        node: [20, 22]
+        python: ["3.9", "3.12"]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: 18
-      - run: npm install
+          node-version: ${{ matrix.node }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - run: npm ci
       - run: npm run build
+      - name: Install the engine from PyPI in a separate environment
+        shell: bash
+        run: |
+          python -m venv "$RUNNER_TEMP/engine"
+          if [ -f "$RUNNER_TEMP/engine/Scripts/python.exe" ]; then
+            ENGINE_PY="$RUNNER_TEMP/engine/Scripts/python.exe"
+          else
+            ENGINE_PY="$RUNNER_TEMP/engine/bin/python"
+          fi
+          "$ENGINE_PY" -m pip install --disable-pip-version-check "aiss-standard[post-quantum-native]>=2.1.0,<3"
+          echo "E2E_PYTHON=$ENGINE_PY" >> "$GITHUB_ENV"
+      - run: npm test
