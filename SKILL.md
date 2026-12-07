@@ -22,7 +22,7 @@ metadata:
 ## Installation user (local)
 ```bash
 npm install @piqrypt/mcp-server
-claude mcp add piqrypt -- node dist/index.js
+npx -y @piqrypt/mcp-server
 ```
 
 ## MCP Tools disponibles

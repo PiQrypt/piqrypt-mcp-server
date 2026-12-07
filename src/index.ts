@@ -1,26 +1,18 @@
 #!/usr/bin/env node
 /**
  * PiQrypt MCP Server
- * 
- * Provides Model Context Protocol access to PiQrypt cryptographic audit trail.
- * 
+ *
+ * Signs and hash-chains agent events with hybrid AISS-2.1 signatures
+ * (Ed25519 + ML-DSA-65) through the open AISS standard (aiss-standard, MIT).
+ *
  * Security model:
- * - All cryptographic operations delegated to Python CLI
- * - No private keys accessed by this server
- * - Process isolation via subprocess
- * 
+ * - Cryptography runs in a separate Python process; this server never reads a key.
+ * - No shell: arguments are passed as an array, requests as JSON on stdin.
+ * - Keys are local (~/.aiss). Set PIQRYPT_KEY_PASSPHRASE to encrypt them at rest.
+ *
  * Usage:
- *   node dist/index.js
- * 
- * MCP Client configuration:
- *   {
- *     "mcpServers": {
- *       "piqrypt": {
- *         "command": "node",
- *         "args": ["/path/to/piqrypt-mcp-server/dist/index.js"]
- *       }
- *     }
- *   }
+ *   npx @piqrypt/mcp-server            run the MCP server on stdio
+ *   npx @piqrypt/mcp-server --setup    prepare the Python engine, then exit
  */
 
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
@@ -30,9 +22,10 @@ import {
   ListToolsRequestSchema,
   Tool,
 } from '@modelcontextprotocol/sdk/types.js';
-import { spawnSync } from 'child_process';
+import { readFileSync } from 'fs';
 import { fileURLToPath } from 'url';
 import { dirname, join } from 'path';
+import { callBridge, resolvePython, probe, ENGINE_SPEC } from './python-env.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -40,27 +33,10 @@ const __dirname = dirname(__filename);
 // Path to Python bridge
 const PYTHON_BRIDGE = join(__dirname, '../src/python/bridge.py');
 
-/**
- * Execute Python bridge command
- */
-function callPythonBridge(command: string, params: any): any {
-  const pythonCmd = process.env.PIQRYPT_PYTHON
-    || (process.platform === 'win32' ? 'python' : 'python3');
-
-  const result = spawnSync(
-    pythonCmd,
-    [PYTHON_BRIDGE, command, JSON.stringify(params)],
-    { encoding: 'utf-8', timeout: 30000 }
-  );
-
-  if (result.error) throw new Error(`PiQrypt bridge spawn error: ${result.error.message}`);
-  if (result.status !== 0) throw new Error(`PiQrypt bridge error: ${result.stderr}`);
-
-  const stdout = result.stdout;
-  const jsonStart = stdout.indexOf('{');
-  if (jsonStart === -1) throw new Error(`No JSON in bridge output: ${stdout}`);
-  return JSON.parse(stdout.slice(jsonStart));
-}
+// Version reported by the server: read from package.json
+const PACKAGE_VERSION: string = JSON.parse(
+  readFileSync(join(__dirname, '../package.json'), 'utf-8')
+).version;
 
 /**
  * Tool definitions
@@ -68,21 +44,21 @@ function callPythonBridge(command: string, params: any): any {
 const tools: Tool[] = [
   {
     name: 'piqrypt_stamp_event',
-    description: 'Create a tamper-proof cryptographic record of an agent decision. Signs the event with Ed25519, links it to the previous event in a hash chain (AISS v2.0). Call this after every significant agent action. Required for GDPR Art.22, EU AI Act Art.13, HIPAA audit trail, SEC/FINRA trading compliance.',
+    description: 'Record an agent decision as a signed, hash-chained event. Each event is signed with hybrid Ed25519 + ML-DSA-65 (a FIPS 204 algorithm) and linked to the previous event of the same agent_id; the first event of an agent starts its chain. Keys are generated and kept locally. Returns the event hash, its position in the chain and whether the keys are encrypted at rest; when they are not, the answer carries a key_warning.',
     inputSchema: {
       type: 'object',
       properties: {
         agent_id: {
           type: 'string',
-          description: 'Agent identifier (e.g., "trading_bot_v1", "hr_decision_engine")',
+          description: 'Agent identifier, 1 to 64 characters among letters, digits, "_", "." and "-" (e.g., "trading_bot_v1")',
         },
         payload: {
           type: 'object',
-          description: 'Event payload containing decision data (JSON object)',
+          description: 'Event payload containing decision data (JSON object, 256 KiB at most)',
         },
         previous_hash: {
           type: 'string',
-          description: 'Optional hash of previous event for chain integrity',
+          description: 'Optional hash of the previous event. Must equal the current chain tip, otherwise the call is refused.',
         },
       },
       required: ['agent_id', 'payload'],
@@ -90,22 +66,26 @@ const tools: Tool[] = [
   },
   {
     name: 'piqrypt_verify_chain',
-    description: 'Verify that an agent\'s decision history is intact and untampered. Detects modified events, missing events, hash chain breaks, and forks. Call before trusting any historical agent output.',
+    description: 'Verify events: signatures (both algorithms), hash links and agent identity, using the public keys of the agent\'s local identity. Pass events, or only an agent_id to verify that agent\'s whole stored chain without resending it. Reports the first failing event and why. A valid chain shows that no event was changed or inserted, and that none was removed from the middle of the chain. Deleting the most recent events cannot be detected from the chain alone. An empty list or a single event is not proof of a chain; events_checked says how many were examined.',
     inputSchema: {
       type: 'object',
       properties: {
         events: {
           type: 'array',
-          description: 'Array of PiQrypt events to verify',
+          description: 'Array of PiQrypt events to verify. Optional when agent_id is given: the agent\'s stored chain is then verified.',
           items: { type: 'object' },
         },
+        agent_id: {
+          type: 'string',
+          description: 'Optional agent identifier whose local identity is used for verification. Without events, its whole stored chain is verified. If both are omitted the call is an error; with events only, the identity is looked up from the first event.',
+        },
       },
-      required: ['events'],
+      required: [],
     },
   },
   {
     name: 'piqrypt_export_audit',
-    description: 'Export the complete agent audit trail to a portable JSON archive. Set certified=true to request a PiQrypt CA signature for legal admissibility (eIDAS Art.26). The export is self-contained and verifiable without PiQrypt installed.',
+    description: 'Export an agent\'s events as a portable JSON archive with the public keys and a chain verification summary. The archive is written to a file under ~/.aiss/exports and its path is returned; it is also returned inline when it is 64 KiB or less. The archive is never certified (certified is always false): certified exports and .pqz archives belong to the full PiQrypt edition.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -115,13 +95,13 @@ const tools: Tool[] = [
         },
         certified: {
           type: 'boolean',
-          description: 'Create certified export (requires Pro license)',
+          description: 'Accepted for compatibility; the answer states certified: false and why',
           default: false,
         },
         output_format: {
           type: 'string',
           enum: ['json', 'pqz'],
-          description: 'Output format (json or encrypted pqz archive)',
+          description: 'Only json is produced; pqz is answered with a json archive and a note',
           default: 'json',
         },
       },
@@ -130,10 +110,14 @@ const tools: Tool[] = [
   },
   {
     name: 'piqrypt_search_events',
-    description: 'Search the agent\'s cryptographic event history by type, time range, or session. Returns signed events with chain metadata. Use to reconstruct what an agent did during a specific period.',
+    description: 'Search stored events, newest first. Filter by agent_id, event type (payload field event_type or type), time range, or text contained in the payload. Results are compact (position, timestamp, event_type, event_hash, payload); set full to also get the signed events. The answer is capped at 512 KiB and sets truncated when results were left out.',
     inputSchema: {
       type: 'object',
       properties: {
+        agent_id: {
+          type: 'string',
+          description: 'Optional agent identifier; omit to search every agent created by this server',
+        },
         event_type: {
           type: 'string',
           description: 'Filter by event type (e.g., "trade_executed", "decision_made")',
@@ -146,10 +130,19 @@ const tools: Tool[] = [
           type: 'number',
           description: 'End timestamp (Unix UTC seconds)',
         },
+        contains: {
+          type: 'string',
+          description: 'Case-insensitive text that must appear in the payload',
+        },
         limit: {
           type: 'number',
-          description: 'Maximum number of results',
+          description: 'Maximum number of results (up to 1000)',
           default: 100,
+        },
+        full: {
+          type: 'boolean',
+          description: 'Also return the complete signed event of each result (about 5 KB each)',
+          default: false,
         },
       },
     },
@@ -162,7 +155,7 @@ const tools: Tool[] = [
 const server = new Server(
   {
     name: 'piqrypt-mcp-server',
-    version: '1.5.9',
+    version: PACKAGE_VERSION,
   },
   {
     capabilities: {
@@ -193,7 +186,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
 
     switch (name) {
       case 'piqrypt_stamp_event':
-        result = callPythonBridge('stamp', {
+        result = await callBridge(PYTHON_BRIDGE, 'stamp', {
           agent_id: args.agent_id,
           payload: args.payload,
           previous_hash: args.previous_hash,
@@ -201,13 +194,14 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         break;
 
       case 'piqrypt_verify_chain':
-        result = callPythonBridge('verify', {
+        result = await callBridge(PYTHON_BRIDGE, 'verify', {
           events: args.events,
+          agent_id: args.agent_id,
         });
         break;
 
       case 'piqrypt_export_audit':
-        result = callPythonBridge('export', {
+        result = await callBridge(PYTHON_BRIDGE, 'export', {
           agent_id: args.agent_id,
           certified: args.certified || false,
           output_format: args.output_format || 'json',
@@ -215,11 +209,14 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         break;
 
       case 'piqrypt_search_events':
-        result = callPythonBridge('search', {
+        result = await callBridge(PYTHON_BRIDGE, 'search', {
+          agent_id: args.agent_id,
           event_type: args.event_type,
           from_timestamp: args.from_timestamp,
           to_timestamp: args.to_timestamp,
+          contains: args.contains,
           limit: args.limit || 100,
+          full: args.full === true,
         });
         break;
 
@@ -249,9 +246,29 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
 });
 
 /**
+ * --setup: prepare the Python engine and exit
+ */
+async function setup(): Promise<void> {
+  try {
+    const python = await resolvePython();
+    const info = await probe(python);
+    console.log(
+      `PiQrypt engine ready: ${python} (aiss-standard ${info?.version}, backend ${info?.backend})`);
+  } catch (error: any) {
+    console.error(`PiQrypt setup failed: ${error.message}`);
+    console.error(`Expected engine: pip install "${ENGINE_SPEC}"`);
+    process.exit(1);
+  }
+}
+
+/**
  * Start server
  */
 async function main() {
+  if (process.argv.includes('--setup')) {
+    await setup();
+    return;
+  }
   const transport = new StdioServerTransport();
   await server.connect(transport);
   console.error('PiQrypt MCP Server running on stdio');

@@ -1,6 +1,6 @@
 {
   "name": "PiQrypt MCP Server",
-  "description": "Cryptographic audit trail for AI agents via Model Context Protocol. Every AI decision signed Ed25519, hash-chained, tamper-proof. AISS-1.0 compliant. Post-quantum ready.",
+  "description": "Signed, hash-chained agent events over the Model Context Protocol. Hybrid Ed25519 + ML-DSA-65 signatures (AISS-2.1), local keys, open standard.",
   "license": "MIT",
   "homepage": "https://piqrypt.com",
   "author": {
@@ -10,7 +10,6 @@
   },
   "categories": [
     "Security",
-    "Compliance",
     "AI Agents",
     "Audit"
   ],
@@ -18,43 +17,40 @@
     "cryptography",
     "audit-trail",
     "ai-agents",
-    "compliance",
     "post-quantum",
     "ed25519",
+    "ml-dsa",
     "hash-chain",
     "aiss",
     "piqrypt",
-    "gdpr",
-    "hipaa",
-    "sec",
     "mcp"
   ],
   "tools": [
     {
       "name": "piqrypt_stamp_event",
-      "description": "Sign an AI decision with Ed25519 cryptographic proof. Returns a hash-chained, tamper-proof event conforming to AISS-1.0.",
+      "description": "Record an agent decision as a signed, hash-chained event (hybrid Ed25519 + ML-DSA-65, AISS-2.1). The first event of an agent starts its chain; later events chain automatically.",
       "inputSchema": {
         "type": "object",
         "required": ["agent_id", "payload"],
         "properties": {
           "agent_id": {
             "type": "string",
-            "description": "Agent identifier"
+            "description": "Agent identifier: 1 to 64 characters among letters, digits, _ . -"
           },
           "payload": {
             "type": "object",
-            "description": "Decision data to sign (never stored raw — only hashed)"
+            "description": "Decision data to sign (JSON object, 256 KiB at most)"
           },
           "previous_hash": {
             "type": "string",
-            "description": "Hash of previous event for chain linking (optional)"
+            "description": "Optional. Must equal the current chain tip, otherwise the call is refused"
           }
         }
       }
     },
     {
       "name": "piqrypt_verify_chain",
-      "description": "Verify the cryptographic integrity of an event chain. Returns chain_valid: true/false with detailed error report.",
+      "description": "Verify an array of events against the agent's local public keys. Returns valid, events_checked and the first failing event.",
       "inputSchema": {
         "type": "object",
         "required": ["events"],
@@ -62,13 +58,17 @@
           "events": {
             "type": "array",
             "description": "Array of AISS-stamped events to verify"
+          },
+          "agent_id": {
+            "type": "string",
+            "description": "Optional agent identifier whose stored identity is used"
           }
         }
       }
     },
     {
       "name": "piqrypt_export_audit",
-      "description": "Export the full audit trail for compliance. Supports JSON and .pqz certified archive formats (SEC, FINRA, GDPR, HIPAA).",
+      "description": "Export an agent's events, public keys and a verification summary as an uncertified JSON archive. Certified exports and .pqz belong to the full PiQrypt edition.",
       "inputSchema": {
         "type": "object",
         "required": ["agent_id"],
@@ -79,13 +79,13 @@
           },
           "certified": {
             "type": "boolean",
-            "description": "Request PiQrypt CA certification",
+            "description": "Accepted for compatibility; the answer always has certified: false",
             "default": false
           },
           "output_format": {
             "type": "string",
             "enum": ["json", "pqz"],
-            "description": "Export format",
+            "description": "Only json is produced",
             "default": "json"
           }
         }
@@ -93,10 +93,18 @@
     },
     {
       "name": "piqrypt_search_events",
-      "description": "Search the agent's event history via SQLite index. Filter by event type, time range, or agent ID.",
+      "description": "Search stored events, newest first. Filter by agent ID, event type, time range or text in the payload.",
       "inputSchema": {
         "type": "object",
         "properties": {
+          "agent_id": {
+            "type": "string",
+            "description": "Optional agent identifier"
+          },
+          "contains": {
+            "type": "string",
+            "description": "Text that must appear in the payload"
+          },
           "event_type": {
             "type": "string",
             "description": "Filter by event type"
@@ -119,8 +127,8 @@
     }
   ],
   "requirements": {
-    "runtime": ["node>=18", "python>=3.8"],
-    "packages": ["piqrypt"]
+    "runtime": ["node>=18", "python>=3.9"],
+    "packages": ["aiss-standard"]
   },
   "install": {
     "npm": "@piqrypt/mcp-server",
@@ -138,8 +146,8 @@
   },
   "links": {
     "github": "https://github.com/PiQrypt/piqrypt-mcp-server",
-    "documentation": "https://github.com/PiQrypt/piqrypt-mcp-server/blob/main/docs/mcp-setup.md",
-    "core_library": "https://github.com/piqrypt/piqrypt",
-    "pypi": "https://pypi.org/project/piqrypt/"
+    "documentation": "https://github.com/PiQrypt/piqrypt-mcp-server#readme",
+    "core_library": "https://github.com/PiQrypt/aiss-standard",
+    "pypi": "https://pypi.org/project/aiss-standard/"
   }
 }

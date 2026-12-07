@@ -1,6 +1,51 @@
-﻿# Changelog — PiQrypt MCP Server
+# Changelog — PiQrypt MCP Server
 
 All notable changes to the PiQrypt MCP Server will be documented in this file.
+
+## [1.6.0] - 2026-12-07
+
+### Added
+- Hybrid AISS-2.1 signatures (Ed25519 + ML-DSA-65) through the open `aiss-standard` engine; one
+  hybrid identity per `agent_id`, stored under `~/.aiss`
+- Automatic chaining: the first event of an agent starts its chain, later events link to the tip
+  under a cross-process lock; a `previous_hash` that is not the tip is refused
+- `piqrypt_verify_chain`: optional `agent_id`, verification with the agent's public keys bound to
+  its id, first failing event reported, `events_checked` returned
+- `piqrypt_search_events`: optional `agent_id` and `contains`, newest first
+- `PIQRYPT_KEY_PASSPHRASE` encrypts keys at rest; `key_protection` is reported on every stamp
+- Dedicated Python environment created on first use (`~/.piqrypt-mcp/venv`), `--setup`,
+  `PIQRYPT_MCP_HOME`; `Dockerfile`
+- End-to-end test suite (`npm test`)
+- `piqrypt_verify_chain` with only an `agent_id` verifies the agent's whole stored chain; `events`
+  is now optional (giving neither is an error)
+- `piqrypt_search_events`: optional `full` to include the signed events
+- `key_warning` text on every stamp answer whose `key_protection` is `none`; the bridge's stderr
+  is forwarded to the server's stderr
+
+### Changed
+- No shell anywhere: Python is started with an argument array and a JSON request on stdin
+- `piqrypt_export_audit` returns the archive in the answer, always `certified: false`; `certified`
+  and `pqz` requests get a `note` (certified exports belong to the full PiQrypt edition)
+- Tool descriptions and README no longer claim legal admissibility or regulatory compliance
+- Server version is read from `package.json`
+- `piqrypt_search_events` answers are compact by default (`position`, `timestamp`, `event_type`,
+  `event_hash`, `payload`) and capped at 512 KiB (`truncated`, `total_matches`)
+- `piqrypt_export_audit` writes the archive to `~/.aiss/exports/<agent>-<UTC timestamp>.json` and
+  returns its `path`; the archive is returned inline only when it is 64 KiB or less
+- The verification wording states that deleting the most recent events cannot be detected from the
+  chain alone
+- Removed `docs/rfc-compliance.md` and `docs/n8n-integration.md` (they described certified exports
+  and regulatory standing that this server does not provide; still in git history)
+- `agent_id` is validated (it maps to a folder); payloads are capped at 256 KiB
+
+### Fixed
+- `piqrypt_search_events` always returned zero results
+- Nothing is read from or written to `~/.piqrypt` any more
+
+### Removed
+- `mcp-publisher.exe` from the repository (still in history)
+
+---
 
 ## [1.5.12] - 2026-05-06
 
@@ -58,7 +103,7 @@ All notable changes to the PiQrypt MCP Server will be documented in this file.
 
 ### Fixed
 - bridge.py: real AISS v2.0 signatures replacing mocks
-- bridge.py: removed hardcoded paths (`/home/claude/piqrypt-v1.3.0`)
+- bridge.py: removed hardcoded paths (a hardcoded home path)
 - bridge.py: direct aiss import (no subprocess CLI)
 - bridge.py: fd-level stdout redirect so aiss verbose output does not corrupt JSON
 
@@ -87,7 +132,7 @@ All notable changes to the PiQrypt MCP Server will be documented in this file.
 - 4 tools exposed: `piqrypt_stamp_event`, `piqrypt_verify_chain`, `piqrypt_export_audit`, `piqrypt_search_events`
 - Stdio transport (local IPC, no network)
 - Input validation + error handling
-- Compatible with any MCP-compatible client (Claude Desktop, n8n 1.88+, and others)
+- Compatible with any MCP-compatible client (desktop MCP clients, n8n 1.88+, and others)
 
 **Python Bridge**
 - `src/python/bridge.py` â€” subprocess wrapper for PiQrypt CLI
@@ -109,7 +154,7 @@ All notable changes to the PiQrypt MCP Server will be documented in this file.
 - âœ… External certification compatible
 
 **Use Cases**
-- AI agents (Claude Desktop with MCP)
+- AI agents (desktop MCP clients)
 - n8n workflow automation (no-code audit trail)
 - Trading bots (SEC/FINRA compliance)
 - HR automation (GDPR compliance)

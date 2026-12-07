@@ -1,17 +1,17 @@
 {
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.github.PiQrypt/audit-trail",
-  "description": "Cryptographic audit trail for AI agents. Sign, verify, export. GDPR/HIPAA/EU AI Act.",
+  "description": "Signed, hash-chained agent events with hybrid Ed25519 + ML-DSA-65 signatures, local keys, open AISS standard.",
   "repository": {
     "url": "https://github.com/PiQrypt/piqrypt-mcp-server",
     "source": "github"
   },
-  "version": "1.5.2",
+  "version": "1.6.0",
   "packages": [
     {
       "registryType": "npm",
       "identifier": "@piqrypt/mcp-server",
-      "version": "1.5.2",
+      "version": "1.6.0",
       "transport": {
         "type": "stdio"
       }

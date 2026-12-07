@@ -1,477 +1,192 @@
 # PiQrypt MCP Server
 <!-- mcp-name: io.github.PiQrypt/audit-trail -->
 
-**Cryptographic Audit Trail for AI Agents via Model Context Protocol**
+**Signed, hash-chained agent events over the Model Context Protocol**
 
 [![MCP](https://img.shields.io/badge/MCP-Compatible-blue)](https://modelcontextprotocol.io)
 [![npm downloads](https://img.shields.io/npm/dt/%40piqrypt%2Fmcp-server?style=flat-square&color=00e09a)](https://www.npmjs.com/package/@piqrypt/mcp-server)
-[![AISS](https://img.shields.io/badge/AISS-v2.0-green)](https://aiss-standard.org)
+[![AISS](https://img.shields.io/badge/AISS-2.1-green)](https://aiss-standard.org)
 [![License](https://img.shields.io/badge/license-MIT-green)](LICENSE)
-[![Python](https://img.shields.io/badge/python-3.8+-blue)](https://python.org)
+[![Python](https://img.shields.io/badge/python-3.9+-blue)](https://python.org)
 [![Node](https://img.shields.io/badge/node-18+-green)](https://nodejs.org)
-[![Add to Cursor](https://img.shields.io/badge/Cursor-Install%20MCP-blue)](cursor://anysphere.cursor-deeplink/mcp/install?name=piqrypt&config=eyJjb21tYW5kIjoicGlxcnlwdC1tY3Atc2VydmVyIiwiYXJncyI6W119)
-[![Install in Claude](https://img.shields.io/badge/Claude-Install%20MCP-blue)](https://claude.ai/settings/integrations)
----
-
-## 🚀 What is PiQrypt MCP?
-
-PiQrypt MCP Server provides **Model Context Protocol** access to [PiQrypt](https://github.com/piqrypt/piqrypt) — the post-quantum cryptographic audit trail for AI agents.
-
-**Use cases:**
-- 🤖 **AI Agents**: Sign every decision with cryptographic proof
-- 📊 **n8n Workflows**: Add audit trail to automation workflows
-- 🏦 **Trading Bots**: SEC/FINRA compliance for automated trading
-- 👥 **HR Automation**: GDPR-compliant AI hiring decisions
-- 🏥 **Healthcare AI**: HIPAA audit trail for medical decisions
 
 ---
 
-## 📦 Installation
+## What it does
 
-### Prerequisites
+Each event your agent records is signed with **hybrid Ed25519 + ML-DSA-65** signatures
+(ML-DSA-65 is the FIPS 204 algorithm) and linked by hash to the previous event of the same
+agent. Anyone holding the agent's public keys can check that no event was changed or
+inserted, and that none was removed from the middle of the chain. Deleting the most recent
+events cannot be detected from the chain alone. Everything runs on your machine, on the open
+[AISS standard](https://aiss-standard.org) (`aiss-standard`, MIT).
 
-**1. Install piqrypt (required — Python 3.8+)**
+This server does not give legal advice and makes no compliance claim. It produces a
+verifiable record; what that record is worth to an auditor or a court is for them to decide.
 
-```bash
-pip install piqrypt
-```
+## Quick start
 
-The MCP server delegates all cryptographic operations to the `piqrypt` Python package.
-If it is not installed, the server will return a clear error on every tool call.
-
-**2. Install the MCP server (Node.js 18+)**
-
-```bash
-npm install -g @piqrypt/mcp-server
-```
-
-### Install via npx (no global install)
+You need **Node.js 18+** and **Python 3.9+**. Nothing else: the first tool call creates a
+private Python environment and installs the engine (about a minute, network needed once).
+To do that step ahead of time:
 
 ```bash
-npx @piqrypt/mcp-server
+npx -y @piqrypt/mcp-server --setup
 ```
+
+### Desktop chat clients
+
+Add this to the client's MCP configuration file (the `mcpServers` section of its JSON settings):
+
+```json
+{
+  "mcpServers": {
+    "piqrypt": {
+      "command": "npx",
+      "args": ["-y", "@piqrypt/mcp-server"]
+    }
+  }
+}
+```
+
+### Any MCP client
+
+Command `npx`, arguments `-y @piqrypt/mcp-server`, stdio transport. On Windows, a client that
+cannot start `npx` directly can use `cmd` with arguments `/c npx -y @piqrypt/mcp-server`.
+
+### Docker
+
+```bash
+docker build -t piqrypt-mcp-server .
+docker run -i --rm -v piqrypt-data:/data piqrypt-mcp-server
+```
+
+The image has the engine installed and keeps keys and events in the `/data` volume.
 
 ### Build from source
 
 ```bash
-git clone https://github.com/piqrypt/piqrypt-mcp-server
+git clone https://github.com/PiQrypt/piqrypt-mcp-server
 cd piqrypt-mcp-server
 npm install
 npm run build
+node dist/index.js --setup
 ```
 
-### PIQRYPT_PYTHON — custom Python environment
-
-By default the server uses `python3` (Linux/Mac) or `python` (Windows).
-If `piqrypt` is installed in a virtual environment, set this variable to point to the right interpreter:
-
-**Windows**
-```cmd
-set PIQRYPT_PYTHON=C:\path\to\venv\Scripts\python.exe
-```
-
-**Linux / Mac**
-```bash
-export PIQRYPT_PYTHON=/path/to/venv/bin/python
-```
-
-To make it persistent, add it to your MCP client configuration:
-
-```json
-{
-  "mcpServers": {
-    "piqrypt": {
-      "command": "piqrypt-mcp-server",
-      "args": [],
-      "env": {
-        "PIQRYPT_PYTHON": "/path/to/venv/bin/python"
-      }
-    }
-  }
-}
-```
-
----
-
-## ⚙️ Configuration
-
-### Claude Desktop
-
-Add to `~/Library/Application Support/Claude/claude_desktop_config.json`:
-
-```json
-{
-  "mcpServers": {
-    "piqrypt": {
-      "command": "piqrypt-mcp-server",
-      "args": []
-    }
-  }
-}
-```
-
-### n8n (v1.88+)
-
-1. Install n8n MCP integration
-2. Add PiQrypt MCP server to configuration
-3. Use in workflows via MCP node
-
----
-
-## Compatible with
-
-### MCP clients
-| Client | Version | Notes |
-|--------|---------|-------|
-| Any MCP-compatible client | MCP spec 2024-11+ | stdio transport |
-| n8n | 1.88+ | via MCP node |
-| Cursor | any | add to mcp settings |
-| VS Code | any | add to mcp settings |
-| Continue | any | add to mcp settings |
-| Windsurf | any | add to mcp settings |
-
-### Automation platforms (via MCP node)
-| Platform | Integration | Use case |
-|----------|-------------|----------|
-| n8n | MCP node (native) | No-code audit trail |
-| Make.com | HTTP module | Webhook-triggered stamping |
-| Zapier | Webhooks + HTTP | Basic event recording |
-
-### What you can audit with PiQrypt MCP
-
-Every tool call goes through the same 4 operations —
-stamp, verify, export, search. Here is what that means
-in practice depending on your context:
-
-**Automated trading / finance**
-Any agent that submits orders, rebalances portfolios,
-or triggers transactions can stamp each decision before
-execution. The signed chain is exportable for SEC/FINRA
-audit without any additional infrastructure.
-
-**HR and hiring automation**
-Any workflow that evaluates candidates, scores CVs,
-or routes applicants can stamp each decision. Provides
-a GDPR Art.22 compliant audit trail for AI-assisted
-hiring — who decided what, when, and what data was used
-(hashed, never stored raw).
-
-**Content and publishing pipelines**
-Any agent that drafts, approves, or publishes content
-can stamp each step. Useful when multiple AI agents
-collaborate and you need to prove attribution —
-which agent wrote what, in what order.
-
-**DevOps and CI/CD**
-Any agent that triggers deployments, merges branches,
-or rotates secrets can stamp each action. Provides a
-tamper-evident record of infrastructure changes made
-by autonomous agents.
-
-**Healthcare and medical AI**
-Any diagnostic or triage agent can stamp each
-recommendation. Provides a HIPAA-compliant audit trail
-linking each AI output to a verifiable agent identity.
-
-**The common pattern in all cases:**
-```
-[Agent makes decision]
-↓
-piqrypt_stamp_event    ← sign + chain
-↓
-[Agent executes action]
-↓
-piqrypt_export_audit   ← portable proof, verifiable
-                          without PiQrypt installed
-```
-
----
-
-## 🛠️ Available Tools
-
-### 1. `piqrypt_stamp_event`
-
-Sign an AI decision with cryptographic proof.
-
-**Parameters:**
-- `agent_id` (string, required): Agent identifier
-- `payload` (object, required): Decision data
-- `previous_hash` (string, optional): Previous event hash for chaining
-
-**Example:**
-```typescript
-const event = await mcp.call('piqrypt_stamp_event', {
-  agent_id: 'trading_bot_v1',
-  payload: {
-    action: 'buy',
-    symbol: 'AAPL',
-    quantity: 100,
-    price: 150.25
-  }
-});
-```
-
-**Returns:**
-```json
-{
-  "version": "AISS-1.0",
-  "agent_id": "trading_bot_v1",
-  "timestamp": 1739382400,
-  "nonce": "uuid-...",
-  "payload": { ... },
-  "previous_hash": "sha256:...",
-  "signature": "base64:..."
-}
-```
-
----
-
-### 2. `piqrypt_verify_chain`
-
-Verify integrity of event chain.
-
-**Parameters:**
-- `events` (array, required): Events to verify
-
-**Example:**
-```typescript
-const result = await mcp.call('piqrypt_verify_chain', {
-  events: [event1, event2, event3]
-});
-```
-
-**Returns:**
-```json
-{
-  "valid": true,
-  "events_count": 3,
-  "chain_hash": "sha256:...",
-  "errors": []
-}
-```
-
----
-
-### 3. `piqrypt_export_audit`
-
-Export audit trail for compliance.
-
-**Parameters:**
-- `agent_id` (string, required): Agent to export
-- `certified` (boolean): Request PiQrypt certification
-- `output_format` (string): `json` or `pqz`
-
-**Example:**
-```typescript
-const audit = await mcp.call('piqrypt_export_audit', {
-  agent_id: 'trading_bot_v1',
-  certified: true,
-  output_format: 'json'
-});
-```
-
----
-
-### 4. `piqrypt_search_events`
-
-Fast search via SQLite index.
-
-**Parameters:**
-- `event_type` (string, optional): Filter by type
-- `from_timestamp` (number, optional): Start time
-- `to_timestamp` (number, optional): End time
-- `limit` (number): Max results (default: 100)
-
-**Example:**
-```typescript
-const trades = await mcp.call('piqrypt_search_events', {
-  event_type: 'trade_executed',
-  from_timestamp: 1739300000,
-  limit: 50
-});
-```
-
----
-
-## 📊 Vigil Dashboard (optional, free)
-
-Every stamped event is visible in Vigil —
-PiQrypt's local monitoring dashboard.
-
-> **Note:** Vigil is not launched automatically by the MCP server.
-> You must start it separately before opening the dashboard.
-
-```bash
-piqrypt vigil
-# → http://localhost:8421
-```
-
-Free tier includes: chain health, VRS risk score,
-7-day history, CRITICAL alerts.
-[Upgrade to Pro](https://piqrypt.com) for 90-day
-history, TrustGate governance, and post-quantum
-signatures.
-
----
-
-## 🗑️ Managing Agents
-
-Agents are created automatically on first stamp. To view and delete agents:
-
-1. Start Vigil: `piqrypt vigil`
-2. Open http://localhost:8421
-3. Go to **All Agents** view
-4. Check the agents to delete → click **✕ Delete selected**
-5. Confirm — Vigil returns to the welcome screen when no agents remain
-
-> Agents are stored in `~/.piqrypt/agents/` on your machine.
-> Deleting an agent removes its keys and event history permanently.
-
----
-
-## 🔒 Security Model
-
-### Process Isolation
-
-```
-┌─────────────────────────────────────┐
-│  MCP Client (any MCP-compatible client)     │
-│  ↓ JSON-RPC over stdio              │
-├─────────────────────────────────────┤
-│  MCP Server (TypeScript/Node.js)    │  ← No crypto here
-│  ↓ subprocess call                  │
-├─────────────────────────────────────┤
-│  Python Bridge (bridge.py)          │
-│  ↓ invokes CLI                      │
-├─────────────────────────────────────┤
-│  PiQrypt CLI (Python)               │
-│  ↓ uses                             │
-├─────────────────────────────────────┤
-│  Core Crypto (aiss package)         │  ← All crypto here
-│  • Ed25519 / Dilithium3             │
-│  • RFC 8785 canonical JSON          │
-│  • Hash chains                      │
-└─────────────────────────────────────┘
-```
-
-### Guarantees
-
-✅ **Private keys never exposed** to MCP layer  
-✅ **All crypto in Python** (Ed25519, Dilithium3)  
-✅ **Same security as CLI** (process isolation)  
-✅ **RFC AISS-1.1 compliant** (identical output)  
-✅ **Input validation** before subprocess call
-
----
-
-## 📚 Examples
-
-### Trading Bot (n8n)
-
-```
-[Webhook: price alert] 
-    ↓
-[AI Decision: buy/sell?]
-    ↓
-[PiQrypt MCP: stamp decision]  ← Audit trail
-    ↓
-[Execute trade API]
-    ↓
-[Database: store proof]
-```
-
-### HR Automation
-
-```
-[Upload CV]
-    ↓
-[AI Agent: evaluate candidate]
-    ↓
-[PiQrypt MCP: stamp evaluation]  ← GDPR compliance
-    ↓
-[Email HR team]
-```
-
----
-
-## 🧪 Testing
-
-```bash
-# Build
-npm run build
-
-# Test bridge
-python3 src/python/bridge.py stamp '{"agent_id":"test","payload":{"action":"test"}}'
-
-# Test MCP server (manual)
-node dist/index.js
-# Then send MCP request via stdin
-```
-
----
-
-## 🔧 Troubleshooting
-
-### `Error: piqrypt is not installed in this Python environment`
-
-The Python interpreter used by the MCP server cannot find the `piqrypt` package.
-
-**Fix:**
-```bash
-pip install piqrypt
-```
-
-If `piqrypt` is installed in a virtual environment and not the system Python, set `PIQRYPT_PYTHON` to point to the correct interpreter:
-
-```bash
-# Linux / Mac
-export PIQRYPT_PYTHON=/path/to/venv/bin/python
-
-# Windows
-set PIQRYPT_PYTHON=C:\path\to\venv\Scripts\python.exe
-```
-
-To verify which Python the server will use:
-```bash
-# Linux / Mac
-$PIQRYPT_PYTHON -c "import aiss; print('ok')"
-
-# Windows
-%PIQRYPT_PYTHON% -c "import aiss; print('ok')"
-```
-
----
-
-## 📖 Documentation
-
-- [MCP Setup Guide](docs/mcp-setup.md)
-- [Tools Reference](docs/tools-reference.md)
-- [n8n Integration](docs/n8n-integration.md)
-- [Security Model](docs/security-model.md)
-- [RFC Compliance](docs/rfc-compliance.md)
-
----
-
-## 🤝 Contributing
-
-We welcome contributions! See [CONTRIBUTING.md](CONTRIBUTING.md).
-
----
-
-## 📄 License
-
-MCP Server → MIT License - see [LICENSE](LICENSE)
-PiQrypt Core → free tier + commercial tiers
-
----
-
-## 🔗 Links
-
-- **PiQrypt Core**: https://github.com/piqrypt/piqrypt
-- **MCP Protocol**: https://modelcontextprotocol.io
-- **n8n**: https://n8n.io
-- **Documentation**: https://docs.piqrypt.com
-
----
-
-**Built with ❤️ by PiQrypt Inc.**
+## Environment variables
+
+| Variable | Purpose |
+|----------|---------|
+| `PIQRYPT_KEY_PASSPHRASE` | Passphrase (8 characters or more). When set, new agent keys are encrypted on disk and the same value is needed to use them. Read from the environment only, never from tool arguments. |
+| `PIQRYPT_PYTHON` | Python interpreter to use. Used only if it already has `aiss-standard` 2.1.0 or later with a working post-quantum backend; otherwise the dedicated environment is used. |
+| `PIQRYPT_MCP_HOME` | Folder of the dedicated Python environment. Default: `~/.piqrypt-mcp` (the environment is `venv` inside it). |
+
+## First run
+
+If `PIQRYPT_PYTHON` does not point to a ready interpreter, the first tool call creates
+`~/.piqrypt-mcp/venv` and runs `pip install "aiss-standard[post-quantum-native]>=2.1.0,<3"`
+in it. Progress is written to stderr, the step is capped at 5 minutes, and if it fails the
+tool error shows the exact commands to run by hand. `--setup` does the same and exits.
+
+## Tools
+
+| Tool | What it does |
+|------|--------------|
+| `piqrypt_stamp_event` | Records an event for an `agent_id`. The first event starts the chain, later ones chain automatically. |
+| `piqrypt_verify_chain` | Verifies events with the agent's public keys and reports the first failing event. |
+| `piqrypt_export_audit` | Exports an agent's events, public keys and a verification summary as JSON. |
+| `piqrypt_search_events` | Searches stored events, newest first. |
+
+### `piqrypt_stamp_event`
+
+- `agent_id` (string, required): 1 to 64 characters among letters, digits, `_`, `.`, `-`. One
+  hybrid identity is created per `agent_id` on first use.
+- `payload` (object, required): up to 256 KiB.
+- `previous_hash` (string, optional): must equal the current chain tip, otherwise the call is
+  refused. Leave it out and the server chains for you.
+
+Returns `agent_id`, `event_hash`, `previous_hash`, `position` (1 for the first event),
+`algorithm` (`AISS-2.1 Ed25519 + ML-DSA-65`), `key_protection` (`none` or `encrypted`), a
+`key_warning` text whenever `key_protection` is `none`, and the signed `event`. Stamping is serialized by a cross-process lock, so several clients can write
+to the same agent safely.
+
+### `piqrypt_verify_chain`
+
+- `events` (array, optional): events to verify.
+- `agent_id` (string, optional): verify against that agent's stored identity. With `agent_id`
+  and no `events`, the agent's whole stored chain is verified, so nothing has to be pasted
+  back. With `events` and no `agent_id`, the identity is looked up from the first event.
+  Giving neither is an error.
+
+Returns `valid` and `events_checked`; on failure, `first_failure` gives the index of the first
+bad event and the reason. The agent id is derived from the public keys, and the check refuses
+an identity whose keys do not produce that id. An empty list is `valid: false`; a single event
+carries a note that it proves no continuity.
+
+### `piqrypt_export_audit`
+
+- `agent_id` (string, required)
+- `certified`, `output_format`: accepted for compatibility. The answer always has
+  `certified: false`.
+
+The archive (events, public keys, verification summary) is always written to
+`~/.aiss/exports/<agent>-<UTC timestamp>.json` (file mode 0600 where the platform honours it)
+and the answer returns `path`, `events_count` and `chain_verification`. The `archive` itself is
+also returned inline only when it is 64 KiB or less. Asking for `certified: true` or `pqz` returns the JSON archive plus a
+  `note`: certified exports and `.pqz` archives belong to the full PiQrypt edition.
+
+### `piqrypt_search_events`
+
+- `agent_id`, `event_type` (payload field `event_type` or `type`), `from_timestamp`,
+  `to_timestamp` (Unix seconds), `contains` (text in the payload), `limit` (default 100,
+  at most 1000). Without `agent_id`, every agent created by this server is searched.
+- `full` (boolean, default false): results are compact (`position`, `timestamp`, `event_type`,
+  `event_hash`, `payload`, no signatures); `full: true` adds the complete signed event of each
+  result (about 5 KB each).
+
+The answer is capped at 512 KiB: results beyond it are left out and `truncated` is `true`
+(`total_matches` still counts every match).
+
+## Where keys and events are stored
+
+Under `~/.aiss/agents/<agent>/` (the AISS standard's own location). Nothing is written to
+`~/.piqrypt`.
+
+**Keys are not encrypted unless `PIQRYPT_KEY_PASSPHRASE` is set when the agent is created.**
+Without it, the private keys are stored in clear in the agent folder, with owner-only
+permissions where the platform supports them (on Windows they rely on the folder's user
+permissions). Every stamp answer for such an agent says `"key_protection": "none"` and carries
+a `key_warning` text, and the warning is also written to the server's stderr. Anyone who can
+read that folder can sign as that agent. With the passphrase set at creation, both keys are
+encrypted at rest (scrypt, AES-256-GCM) and a wrong passphrase is refused. The passphrase does
+not apply to an agent created without one: its keys stay unencrypted even if the variable is
+set later, and the `key_warning` says so. There is no automatic migration; use a new
+`agent_id` to get encrypted keys. The server logs no payload, key or passphrase.
+
+## Free edition: what is and is not included
+
+Included: hybrid Ed25519 + ML-DSA-65 signing, hash chaining, local keys, verification,
+search, uncertified JSON export, the open standard.
+
+Not included: certified exports, `.pqz` archives, trusted timestamps (RFC 3161), and the
+Vigil and TrustGate products. Those belong to the full [PiQrypt](https://piqrypt.com) edition.
+
+## Security notes
+
+- No shell is used anywhere: Python is started with an argument array, the request goes in as
+  JSON on stdin and the answer comes back as JSON on stdout.
+- The Node server never reads a key; signing happens in the Python process.
+- `agent_id` becomes a folder name, so it is validated strictly.
+- Versions 1.5.0 to 1.5.8 passed tool arguments to a shell. Upgrade to 1.6.0.
+
+## Troubleshooting
+
+- **First call is slow or fails:** run `npx -y @piqrypt/mcp-server --setup` and read the
+  messages. It prints the commands to run by hand if the automatic step cannot work.
+- **No Python found:** install Python 3.9 or later, or set `PIQRYPT_PYTHON`.
+- **"wrong passphrase" or "keys are encrypted":** the agent was created with
+  `PIQRYPT_KEY_PASSPHRASE`; give the same value.
+
+## License
+
+MIT, see [LICENSE](LICENSE). Engine: [aiss-standard](https://github.com/PiQrypt/aiss-standard), MIT.

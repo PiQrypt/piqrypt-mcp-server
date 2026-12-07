@@ -1,7 +1,6 @@
 # PiQrypt MCP Server
-Cryptographic audit trail MCP server for AI agents.
-Stamps every agent decision with Ed25519 signature,
-hash-chains events, detects forks and tampering.
+MCP server that records agent decisions as signed, hash-chained events.
+Hybrid Ed25519 + ML-DSA-65 signatures (AISS-2.1), local keys, open standard.
 
 Tools:
   piqrypt_stamp_event    — sign an agent decision
@@ -13,14 +12,13 @@ Install (npm):
   npm install @piqrypt/mcp-server
   npx @piqrypt/mcp-server
 
-Requires Python bridge:
-  pip install piqrypt
+Requires Node.js 18+ and Python 3.9+. The first call prepares a private
+Python environment (aiss-standard); to do it ahead of time:
+  npx -y @piqrypt/mcp-server --setup
 
-Visualize audit trail (free):
-  piqrypt start
-  # → http://localhost:8421
+Keys are stored under ~/.aiss; set PIQRYPT_KEY_PASSPHRASE to encrypt them.
 
-Protocol : AISS v2.0
+Protocol : AISS-2.1
 Standard : https://aiss-standard.org
 Full stack: https://piqrypt.com
 GitHub    : https://github.com/PiQrypt/piqrypt-mcp-server
