@@ -21,8 +21,9 @@ only to agents created while it is set: an agent created without one keeps its c
 even if the variable is set later (no automatic migration). Every stamp answer for such an
 agent says "key_protection": "none" and carries a "key_warning" text.
 
-stderr (forwarded by the Node server) carries only library status lines, agent folder paths,
-event hashes and the key warning. No payload, key or passphrase is written to it.
+stderr (forwarded by the Node server) carries the engine's warnings and errors, agent folder
+paths, one "stamped agent=... position=... hash=..." line per stamp and the key warning. No
+payload, key or passphrase is written to it.
 """
 
 import base64
@@ -37,6 +38,12 @@ import time
 # Library output written to fd 1 (Python level or C level) is sent to stderr.
 _REAL_STDOUT_FD = os.dup(1)
 os.dup2(2, 1)
+
+# The engine's INFO and HINT lines ("[AISS] ...") are noise here, and its "Event signed" line
+# shows a prefix of the event nonce, not of the event hash. The engine reads this level when
+# it is imported, so it is set before any engine import. WARNING and ERROR lines still pass.
+# A value already set in the environment is respected.
+os.environ.setdefault("PIQRYPT_LOG_LEVEL", "WARNING")
 
 MAX_PAYLOAD_BYTES = 256 * 1024
 MAX_REQUEST_BYTES = 64 * 1024 * 1024
@@ -436,6 +443,11 @@ def cmd_stamp(params):
                 priv, priv_pq, crypto_id, payload,
                 previous_hash=tip_hash, tsa_stamp_after=False)
 
+        # The engine adds the unsigned placeholder {"status": "pending"}. This edition has no
+        # timestamp authority, so it would never resolve: drop it. It is outside the signed
+        # document and outside the event hash, so nothing else changes.
+        event.pop("trusted_timestamp", None)
+
         if not e["verify_event"](event, pub, pub_pq):
             raise BridgeError("the new event does not verify with the agent's public keys; not stored")
         e["store_event"](event, agent_name=storage)
@@ -450,6 +462,7 @@ def cmd_stamp(params):
         "algorithm": ALGORITHM,
         "key_protection": protection,
     }
+    _log("stamped agent=%s position=%d hash=%s" % (label, position, result["event_hash"][:12]))
     if protection == "none":
         warning = KEY_WARNING_CREATED_CLEAR if _passphrase() else KEY_WARNING_NO_PASSPHRASE
         result["key_warning"] = warning

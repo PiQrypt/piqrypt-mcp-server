@@ -608,6 +608,209 @@ test('13. key_warning texts and forwarded stderr', needsPython, LONG, async () =
   } finally { await later.close(); }
 });
 
+// ── 1.7.0 A1: no unsigned "trusted_timestamp: pending" placeholder ───────────
+const BRIDGE = join(ROOT, 'src', 'python', 'bridge.py');
+
+test('14. no trusted_timestamp placeholder; a chain that mixes old and new events still verifies',
+  needsPython, LONG, async () => {
+    const home = newHome();
+    const env = envFor(home);
+    const agent = 'ts-mix';
+    const storedEvents = () => agentStoreFiles(home, agent)
+      .flatMap((f) => JSON.parse(readFileSync(f, 'utf8')));
+
+    await withClient(env, async (c) => {
+      // (a) a new event carries no placeholder, in the answer and in the stored file
+      const first = await stamp(c, agent, { event_type: 'new', n: 1 });
+      assert.equal(first.isError, false, first.text);
+      assert.equal('trusted_timestamp' in first.json.event, false);
+      assert.equal(storedEvents().some((ev) => 'trusted_timestamp' in ev), false);
+      // (b) its signatures verify
+      const v1 = await c.tool('piqrypt_verify_chain', { agent_id: agent });
+      assert.equal(v1.json.valid, true);
+      assert.equal(v1.json.events_checked, 1);
+    });
+
+    // (c) an older-style event: produced by the engine itself, placeholder included
+    const helper = join(home, 'legacy_event.py');
+    writeFileSync(helper, [
+      'import importlib.util, sys',
+      'spec = importlib.util.spec_from_file_location("bridge", sys.argv[1])',
+      'b = importlib.util.module_from_spec(spec); spec.loader.exec_module(b)',
+      'agent = sys.argv[2]',
+      'e = b._engine()',
+      'storage = b._storage_name(agent)',
+      'agent_dir = b._agent_dir(storage)',
+      'identity = b._read_identity(agent_dir)',
+      'priv, priv_pq, _ = b._load_private_keys(agent_dir, storage)',
+      'chain = b._load_chain(storage, identity["agent_id"])',
+      'tip = b._event_hash(chain[-1])',
+      'ev = e["stamp_event"](priv, priv_pq, identity["agent_id"], {"event_type": "legacy", "n": 2},',
+      '                      previous_hash=tip, tsa_stamp_after=False)',
+      'assert ev.get("trusted_timestamp") == {"status": "pending"}, ev.get("trusted_timestamp")',
+      'e["store_event"](ev, agent_name=storage)',
+      '# (d) the event hash is the same with and without the key',
+      'without = {k: v for k, v in ev.items() if k != "trusted_timestamp"}',
+      'assert b._event_hash(ev) == b._event_hash(without)',
+      'sys.stderr.write("legacy event stored\\n")',
+    ].join('\n'), 'utf8');
+    const made = spawnSync(PY, ['-I', '-X', 'utf8', helper, BRIDGE, agent], { env, encoding: 'utf8' });
+    assert.equal(made.status, 0, made.stderr);
+    assert.equal(storedEvents().filter((ev) => 'trusted_timestamp' in ev).length, 1);
+
+    await withClient(env, async (c) => {
+      for (const n of [3, 4]) {
+        const r = await stamp(c, agent, { event_type: 'new', n });
+        assert.equal(r.isError, false, r.text);
+        assert.equal(r.json.position, n);
+        assert.equal('trusted_timestamp' in r.json.event, false);
+      }
+      const stored = storedEvents();
+      assert.equal(stored.length, 4);
+      assert.equal(stored.filter((ev) => 'trusted_timestamp' in ev).length, 1);
+      const v = await c.tool('piqrypt_verify_chain', { agent_id: agent });
+      assert.equal(v.json.valid, true);
+      assert.equal(v.json.events_checked, 4);
+      const exp = await exportAgent(c, agent);
+      assert.equal(exp.chain_verification.valid, true);
+      assert.equal(exp.events_count, 4);
+      const sent = await c.tool('piqrypt_verify_chain', { events: exp.archive.events, agent_id: agent });
+      assert.equal(sent.json.valid, true);
+      const s = await c.tool('piqrypt_search_events', { agent_id: agent, limit: 10 });
+      assert.equal(s.json.count, 4);
+      assert.deepEqual(s.json.events.map((x) => x.position), [4, 3, 2, 1]);
+      // (d) adding the key to an event on disk changes neither its hash nor the verdict
+      const before = (await c.tool('piqrypt_search_events', { agent_id: agent })).json.events.map((x) => x.event_hash);
+      storeEditor(home, agent).modify(0, (ev) => { ev.trusted_timestamp = { status: 'pending' }; });
+      const after2 = (await c.tool('piqrypt_search_events', { agent_id: agent })).json.events.map((x) => x.event_hash);
+      assert.deepEqual(after2, before);
+      assert.equal((await c.tool('piqrypt_verify_chain', { agent_id: agent })).json.valid, true);
+    });
+  });
+
+// ── 1.7.0 A2: log lines ─────────────────────────────────────────────────────
+test('15. stderr of a stamp: no engine nonce line, one line with the event hash prefix', needsPython, LONG, async () => {
+  const home = newHome();
+  const c = new Client(envFor(home));
+  try {
+    await c.init();
+    const marker = 'LOG-MARKER-5d21b7';
+    const r = await stamp(c, 'logline', { event_type: 'decision', note: marker });
+    assert.equal(r.isError, false, r.text);
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    assert.ok(!c.stderr.includes('Event signed (hash'), c.stderr);
+    assert.ok(!c.stderr.includes('[AISS]'), 'an engine INFO or HINT line reached stderr:\n' + c.stderr);
+    const m = c.stderr.match(/^\[piqrypt-mcp\] stamped agent=logline position=1 hash=([0-9a-f]{12})$/m);
+    assert.ok(m, 'the stamped line is missing:\n' + c.stderr);
+    assert.equal(m[1], r.json.event_hash.slice(0, 12));
+    assert.equal(c.stderr.split('stamped agent=').length - 1, 1, 'exactly one stamped line');
+    assert.ok(c.stderr.includes('WARNING'), 'the key warning must still reach stderr');
+    assert.ok(!c.stderr.includes(marker), 'a payload value was logged');
+    const r2 = await stamp(c, 'logline', { event_type: 'decision', n: 2 });
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    assert.match(c.stderr, new RegExp(`stamped agent=logline position=2 hash=${r2.json.event_hash.slice(0, 12)}`));
+    // stdout stays clean: only the JSON-RPC answers (the client would have failed to parse otherwise)
+  } finally { await c.close(); }
+});
+
+// ── 1.7.0 B: --report ───────────────────────────────────────────────────────
+const runReportCli = (home, ...args) =>
+  spawnSync(process.execPath, [SERVER, '--report', ...args], { env: envFor(home), encoding: 'utf8', timeout: 120000 });
+const reportFiles = (home) => {
+  const dir = join(home, '.aiss', 'reports');
+  return existsSync(dir) ? readdirSync(dir).map((f) => join(dir, f)) : [];
+};
+
+test('16. --report: escaped, self-contained page with the verdict and the tip hash', needsPython, LONG, async () => {
+  const home = newHome();
+  const agent = 'report.agent';
+  const payloads = [
+    { event_type: 'decision', text: '<script>alert(1)</script>' },
+    { event_type: 'result', text: '"quotes" & ampersand \'single\' <b>bold</b>', unicode: 'éàü 日本語 😀🔐' },
+    { event_type: 'milestone', long: 'L'.repeat(6000) },
+  ];
+  let tip = '';
+  await withClient(envFor(home), async (c) => {
+    for (const p of payloads) {
+      const r = await stamp(c, agent, p);
+      assert.equal(r.isError, false, r.text);
+      tip = r.json.event_hash;
+    }
+  });
+  const run = runReportCli(home, agent, '--no-open');
+  assert.equal(run.status, 0, run.stderr);
+  const files = reportFiles(home);
+  assert.equal(files.length, 1);
+  assert.ok(files[0].startsWith(join(home, '.aiss', 'reports')));
+  assert.match(files[0], /report-report_agent-\d{8}T\d{6}Z\.html$/);
+  const html = readFileSync(files[0], 'utf8');
+  assert.ok(!html.startsWith('﻿'), 'no BOM');
+  assert.ok(html.includes('&lt;script&gt;alert(1)&lt;/script&gt;'), 'the payload is escaped');
+  assert.ok(html.includes('&quot;quotes&quot; &amp; ampersand &#39;single&#39;'), 'quotes and ampersand are escaped');
+  assert.ok(html.includes('日本語 😀🔐'), 'unicode is kept');
+  assert.ok(html.includes(tip), 'the full tip hash is shown');
+  assert.ok(html.includes('Chain valid: 3 events checked'));
+  assert.ok(html.includes('truncated, '), 'a 6000 character payload is cut with a visible note');
+  assert.ok(!html.includes('L'.repeat(4100)), 'the long payload is not shown whole');
+  assert.ok(html.includes("Content-Security-Policy"));
+  for (const banned of ['<script', 'onerror', 'onload', 'http://', 'https://', '<link', '<img', 'src=']) {
+    assert.ok(!html.includes(banned), `the page contains ${banned}`);
+  }
+  assert.ok(html.indexOf('milestone') > html.indexOf('decision'), 'oldest event first');
+  if (process.platform !== 'win32') assert.equal(statSync(files[0]).mode & 0o777, 0o600);
+});
+
+test('17. --report: a tampered chain is shown as INVALID with the position', needsPython, LONG, async () => {
+  const home = newHome();
+  const agent = 'report-bad';
+  await withClient(envFor(home), async (c) => {
+    for (let i = 0; i < 4; i++) assert.equal((await stamp(c, agent, { event_type: 'step', i })).isError, false);
+  });
+  storeEditor(home, agent).modify(1, (ev) => { ev.payload.i = 999; });
+  const run = runReportCli(home, agent, '--no-open');
+  assert.equal(run.status, 0, run.stderr);
+  const html = readFileSync(reportFiles(home)[0], 'utf8');
+  assert.ok(html.includes('Chain INVALID: first failure at position 2'), 'the failing position is named');
+  assert.ok(!html.includes('Chain valid'));
+});
+
+test('18. --report --no-open prints only the path; the stdio server is not started', needsPython, LONG, async () => {
+  const home = newHome();
+  await withClient(envFor(home), async (c) => {
+    assert.equal((await stamp(c, 'path-only', { n: 1 })).isError, false);
+  });
+  const run = runReportCli(home, 'path-only', '--no-open');
+  assert.equal(run.status, 0, run.stderr);
+  const lines = run.stdout.split(/\r?\n/).filter(Boolean);
+  assert.equal(lines.length, 1, run.stdout);
+  assert.ok(existsSync(lines[0]) && lines[0].endsWith('.html'));
+  assert.ok(!run.stderr.includes('running on stdio') && !run.stdout.includes('running on stdio'));
+  // the flag can come first
+  const alt = spawnSync(process.execPath, [SERVER, '--report', 'path-only', '--no-open'],
+    { env: envFor(home), encoding: 'utf8' });
+  assert.equal(alt.status, 0);
+});
+
+test('19. --report: unknown agent or bad agent_id exits 1 and writes nothing', needsPython, LONG, async () => {
+  const home = newHome();
+  for (const bad of ['no-such-agent', '..\\x', 'a/b', 'a'.repeat(65), '']) {
+    const run = runReportCli(home, bad, '--no-open');
+    assert.equal(run.status, 1, `agent_id ${JSON.stringify(bad)}: ${run.stdout}${run.stderr}`);
+    assert.equal(run.stdout.trim(), '');
+    assert.ok(run.stderr.trim().length > 0, 'a message on stderr');
+  }
+  const missing = spawnSync(process.execPath, [SERVER, '--report'], { env: envFor(home), encoding: 'utf8' });
+  assert.equal(missing.status, 1);
+  assert.deepEqual(reportFiles(home), []);
+});
+
+test('20. report.ts never uses a shell', () => {
+  const source = readFileSync(join(ROOT, 'src', 'report.ts'), 'utf8');
+  assert.ok(!/shell\s*:\s*true/.test(source), 'shell: true');
+  assert.ok(!/\bexec\s*\(/.test(source) && !/\bexecSync\s*\(/.test(source), 'exec( or execSync(');
+  assert.ok(/spawn\(command, \[path\]/.test(source), 'the opener is started with an argument array');
+});
+
 // ── real home untouched ─────────────────────────────────────────────────────
 after(() => {
   assert.equal(snapshot(join(REAL_HOME, '.piqrypt')), REAL_BEFORE.piqrypt, 'the real .piqrypt changed');

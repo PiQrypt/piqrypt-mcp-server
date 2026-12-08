@@ -13,6 +13,8 @@
  * Usage:
  *   npx @piqrypt/mcp-server            run the MCP server on stdio
  *   npx @piqrypt/mcp-server --setup    prepare the Python engine, then exit
+ *   npx @piqrypt/mcp-server --report <agent_id> [--no-open]
+ *                                      write an HTML page of an agent's chain, then exit
  */
 
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
@@ -26,6 +28,7 @@ import { readFileSync } from 'fs';
 import { fileURLToPath } from 'url';
 import { dirname, join } from 'path';
 import { callBridge, resolvePython, probe, ENGINE_SPEC } from './python-env.js';
+import { runReport } from './report.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -44,7 +47,7 @@ const PACKAGE_VERSION: string = JSON.parse(
 const tools: Tool[] = [
   {
     name: 'piqrypt_stamp_event',
-    description: 'Record an agent decision as a signed, hash-chained event. Each event is signed with hybrid Ed25519 + ML-DSA-65 (a FIPS 204 algorithm) and linked to the previous event of the same agent_id; the first event of an agent starts its chain. Keys are generated and kept locally. Returns the event hash, its position in the chain and whether the keys are encrypted at rest; when they are not, the answer carries a key_warning.',
+    description: 'Record an agent decision as a signed, hash-chained event. Each event is signed with hybrid Ed25519 + ML-DSA-65 (a FIPS 204 algorithm) and linked to the previous event of the same agent_id; the first event of an agent starts its chain. Keys are generated and kept locally. Returns the event hash, its position in the chain and whether the keys are encrypted at rest; when they are not, the answer carries a key_warning. The recorded time is this machine\'s clock; the free edition has no third-party timestamp.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -267,6 +270,15 @@ async function setup(): Promise<void> {
 async function main() {
   if (process.argv.includes('--setup')) {
     await setup();
+    return;
+  }
+  const reportAt = process.argv.indexOf('--report');
+  if (reportAt >= 0) {
+    // Writes an HTML page and exits: the stdio server is not started.
+    process.exitCode = await runReport(process.argv.slice(reportAt + 1), {
+      bridge: PYTHON_BRIDGE,
+      version: PACKAGE_VERSION,
+    });
     return;
   }
   const transport = new StdioServerTransport();

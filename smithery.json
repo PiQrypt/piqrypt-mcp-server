@@ -28,7 +28,7 @@
   "tools": [
     {
       "name": "piqrypt_stamp_event",
-      "description": "Record an agent decision as a signed, hash-chained event (hybrid Ed25519 + ML-DSA-65, AISS-2.1). The first event of an agent starts its chain; later events chain automatically.",
+      "description": "Record an agent decision as a signed, hash-chained event (hybrid Ed25519 + ML-DSA-65, AISS-2.1). The first event of an agent starts its chain; later events chain automatically. The recorded time is this machine's clock; the free edition has no third-party timestamp.",
       "inputSchema": {
         "type": "object",
         "required": ["agent_id", "payload"],
