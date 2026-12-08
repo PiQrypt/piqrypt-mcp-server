@@ -1,22 +1,30 @@
 # PiQrypt MCP Server
-MCP server that records agent decisions as signed, hash-chained events.
-Hybrid Ed25519 + ML-DSA-65 signatures (AISS-2.1), local keys, open standard.
+A tamper-evident logbook for AI assistants: MCP server that records decisions and actions as
+signed, hash-chained events. Hybrid Ed25519 + ML-DSA-65 signatures (AISS-2.1), local keys, open
+standard, free.
 
 Tools:
-  piqrypt_stamp_event    — sign an agent decision
-  piqrypt_verify_chain   — verify chain integrity
-  piqrypt_export_audit   — export audit trail
-  piqrypt_search_events  — search event history
+  piqrypt_stamp_event    - sign an event and chain it to the previous one
+  piqrypt_verify_chain   - verify an agent's chain (signatures, links, identity)
+  piqrypt_search_events  - search the log, newest first
+  piqrypt_export_audit   - export events, public keys and a verification summary to a JSON file
 
 Install (npm):
-  npm install @piqrypt/mcp-server
-  npx @piqrypt/mcp-server
+  npx -y @piqrypt/mcp-server@latest
 
-Requires Node.js 18+ and Python 3.9+. The first call prepares a private
-Python environment (aiss-standard); to do it ahead of time:
-  npx -y @piqrypt/mcp-server --setup
+Requires Node.js 18+ and Python 3.9+. The first call prepares a private Python environment
+(aiss-standard); to do it ahead of time:
+  npx -y @piqrypt/mcp-server@latest --setup
 
-Keys are stored under ~/.aiss; set PIQRYPT_KEY_PASSPHRASE to encrypt them.
+View a log as a page:
+  npx -y @piqrypt/mcp-server@latest --report <agent_id>
+
+Keys are stored under ~/.aiss; set PIQRYPT_KEY_PASSPHRASE before creating an agent to encrypt them.
+A valid chain shows that no event was changed, inserted or removed from the middle. It does not
+prove the time (machine clock), who holds the keys, or that the latest events are all present.
+
+Instruction profiles (when to sign, what never to store):
+  https://github.com/PiQrypt/piqrypt-mcp-server/tree/main/instructions
 
 Protocol : AISS-2.1
 Standard : https://aiss-standard.org

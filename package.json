@@ -1,6 +1,6 @@
 {
     "name": "@piqrypt/mcp-server",
-    "version": "1.6.0",
+    "version": "1.7.0",
     "description": "MCP server that signs and hash-chains AI agent events with hybrid Ed25519 + ML-DSA-65 signatures, on the open AISS standard. Local keys. Free & open source.",
     "main": "dist/index.js",
     "bin": {
@@ -15,6 +15,7 @@
     },
     "files": [
         "dist/",
+        "instructions/",
         "src/python/bridge.py"
     ],
     "keywords": [

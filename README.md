@@ -1,92 +1,186 @@
 # PiQrypt MCP Server
 <!-- mcp-name: io.github.PiQrypt/audit-trail -->
 
-**Signed, hash-chained agent events over the Model Context Protocol**
+**A tamper-evident logbook for your AI assistant. Signed with post-quantum cryptography. Stored on your machine. Free.**
 
 [![MCP](https://img.shields.io/badge/MCP-Compatible-blue)](https://modelcontextprotocol.io)
+[![npm](https://img.shields.io/npm/v/%40piqrypt%2Fmcp-server?style=flat-square&color=00e09a)](https://www.npmjs.com/package/@piqrypt/mcp-server)
 [![npm downloads](https://img.shields.io/npm/dt/%40piqrypt%2Fmcp-server?style=flat-square&color=00e09a)](https://www.npmjs.com/package/@piqrypt/mcp-server)
 [![AISS](https://img.shields.io/badge/AISS-2.1-green)](https://aiss-standard.org)
 [![License](https://img.shields.io/badge/license-MIT-green)](LICENSE)
-[![Python](https://img.shields.io/badge/python-3.9+-blue)](https://python.org)
-[![Node](https://img.shields.io/badge/node-18+-green)](https://nodejs.org)
+
+Your assistant decides things and does things. A chat history can be edited or deleted. This
+server lets your assistant **sign** what it decides and does, one event after another, into a
+log that is chained by hash and kept on your machine. Months later, you (or anyone you hand the
+log to) can check that nothing was changed, inserted or removed from the middle of it.
 
 ---
 
-## What it does
+## See it in 30 seconds
 
-Each event your agent records is signed with **hybrid Ed25519 + ML-DSA-65** signatures
-(ML-DSA-65 is the FIPS 204 algorithm) and linked by hash to the previous event of the same
-agent. Anyone holding the agent's public keys can check that no event was changed or
-inserted, and that none was removed from the middle of the chain. Deleting the most recent
-events cannot be detected from the chain alone. Everything runs on your machine, on the open
-[AISS standard](https://aiss-standard.org) (`aiss-standard`, MIT).
+> **You:** Record a decision for the agent `deploy-bot`: "Ship v2.3 to production, all tests green."
+>
+> **Assistant:** Signed. `position 1` · `event_hash 3f9a1c…e07b` · Ed25519 + ML-DSA-65
+>
+> **You:** Now record the result: "Deployed, health check OK."
+>
+> **Assistant:** Signed. `position 2`, chained to `3f9a1c…`
+>
+> **You:** Verify the chain.
+>
+> **Assistant:** `valid: true`, 2 events checked.
 
-This server does not give legal advice and makes no compliance claim. It produces a
-verifiable record; what that record is worth to an auditor or a court is for them to decide.
+Change one character of event 1 afterwards, and the same check answers `valid: false` and names
+the event that fails. (Illustrative values, answers abridged. Every real answer also carries the
+full signed event.)
 
-## Quick start
+**Six months later:** ask "what did `deploy-bot` do in December?". The assistant searches the log,
+verifies it, and you can export it as a file for a client, a colleague or an auditor.
 
-You need **Node.js 18+** and **Python 3.9+**. Nothing else: the first tool call creates a
-private Python environment and installs the engine (about a minute, network needed once).
-To do that step ahead of time:
+## Why it is different from a chat history
 
-```bash
-npx -y @piqrypt/mcp-server --setup
-```
+| | Chat history | PiQrypt MCP Server |
+|---|---|---|
+| Can be edited or deleted afterwards | Yes | An edit, an insertion or a removal in the middle is detected |
+| Checkable by someone else | No | Yes, with the agent's public keys |
+| Signed | No | Ed25519 **and** ML-DSA-65 (FIPS 204), both required |
+| Where it lives | Usually the provider's servers | Your machine (`~/.aiss`) |
+| Account, quota, telemetry | Yes | None |
 
-### Desktop chat clients
+Built on the open [AISS standard](https://aiss-standard.org) (`aiss-standard`, MIT).
 
-Add this to the client's MCP configuration file (the `mcpServers` section of its JSON settings):
+## Quick start (about a minute)
+
+You need **Node.js 18+** and **Python 3.9+**. The first tool call creates a private Python
+environment and installs the engine (about a minute, network needed once). To do it ahead of
+time: `npx -y @piqrypt/mcp-server@latest --setup`.
+
+Add this to your client's MCP configuration (the `mcpServers` section of its JSON settings;
+desktop chat clients usually have it under Settings, Developer):
 
 ```json
 {
   "mcpServers": {
     "piqrypt": {
       "command": "npx",
-      "args": ["-y", "@piqrypt/mcp-server"]
+      "args": ["-y", "@piqrypt/mcp-server@latest"]
     }
   }
 }
 ```
 
-### Any MCP client
+Restart the client fully, then ask it: *"Record a test decision for the agent `demo`, then verify
+the chain."*
 
-Command `npx`, arguments `-y @piqrypt/mcp-server`, stdio transport. On Windows, a client that
-cannot start `npx` directly can use `cmd` with arguments `/c npx -y @piqrypt/mcp-server`.
+**Use `@latest`.** Without a version, `npx` can keep serving an old copy from its cache.
 
-### Docker
+<details>
+<summary><b>Windows, slow networks, antivirus that inspects HTTPS</b></summary>
+
+- A client that cannot start `npx` directly (typically one that starts programs without a
+  shell) can use the command `cmd` with the arguments `["/c", "npx", "-y", "@piqrypt/mcp-server@latest"]`.
+- If the first start is slow or fails with a certificate error (an antivirus that inspects HTTPS
+  traffic can cause this), install once and start Node directly. `npx` is then out of the picture:
+
+  ```bash
+  npm install -g @piqrypt/mcp-server
+  npm root -g
+  ```
+
+  Use the program `node` and, as its only argument, the full path to
+  `<npm root -g>/@piqrypt/mcp-server/dist/index.js`. Update later with
+  `npm install -g @piqrypt/mcp-server@latest`.
+- Docker: `docker build -t piqrypt-mcp-server .` then
+  `docker run -i --rm -v piqrypt-data:/data piqrypt-mcp-server` (keys and events live in the
+  `/data` volume).
+- From source: `git clone https://github.com/PiQrypt/piqrypt-mcp-server`, then `npm install`,
+  `npm run build`, `node dist/index.js --setup`.
+</details>
+
+## Make your assistant use it
+
+The server records what the assistant is told to record. It does not watch everything the
+assistant does. So the useful part is a short set of **instructions**: when to sign, what to put
+in an event, what never to put in one.
+
+Pick a profile, copy it into your client's custom instructions (or the instruction file of your
+project), and change the parameters at the top:
+
+| Profile | For |
+|---|---|
+| [`dev`](https://github.com/PiQrypt/piqrypt-mcp-server/blob/main/instructions/dev.md) | Software work: deployments, migrations, deletions, merges |
+| [`publish`](https://github.com/PiQrypt/piqrypt-mcp-server/blob/main/instructions/publish.md) | Texts you publish: prove later what you released and when it was drafted |
+| [`deliverable`](https://github.com/PiQrypt/piqrypt-mcp-server/blob/main/instructions/deliverable.md) | Work delivered to a client with AI assistance: sources, steps, hand-over |
+| [`agent-service`](https://github.com/PiQrypt/piqrypt-mcp-server/blob/main/instructions/agent-service.md) | An agent you operate for customers: one chain per customer, what it did on their behalf |
+
+How to adapt them, in two minutes: [`instructions/README.md`](https://github.com/PiQrypt/piqrypt-mcp-server/blob/main/instructions/README.md).
+An instruction is not a guarantee: a model can forget to sign. The profiles tell it to stop and
+say so when signing fails, and to answer "what did you do" from the log, not from memory.
+
+<!-- REPORT-START -->
+## See your log as a page
 
 ```bash
-docker build -t piqrypt-mcp-server .
-docker run -i --rm -v piqrypt-data:/data piqrypt-mcp-server
+npx -y @piqrypt/mcp-server@latest --report deploy-bot
 ```
 
-The image has the engine installed and keeps keys and events in the `/data` volume.
+Writes one self-contained HTML page (no network, no script) with the chain of events, the result
+of the verification and the hash of the latest event, and opens it. Add `--no-open` to only print
+its path. Pages are saved under `~/.aiss/reports/`.
+<!-- REPORT-END -->
 
-### Build from source
+## What a valid chain proves, and what it does not
 
-```bash
-git clone https://github.com/PiQrypt/piqrypt-mcp-server
-cd piqrypt-mcp-server
-npm install
-npm run build
-node dist/index.js --setup
+**It proves** that each event was signed by the holder of the agent's keys, that no event was
+changed or inserted, and that none was removed from the middle of the chain.
+
+**It does not prove**
+
+- **When.** The time is your machine's clock. The free edition has no third-party timestamp
+  (RFC 3161 is in the full PiQrypt edition). To anchor a date, publish the hash of your latest
+  event somewhere you do not control (a public post, a repository): it then existed at least
+  at that date.
+- **That the latest events are still there.** Deleting the most recent events cannot be detected
+  from the chain alone. The same published hash fixes that: if the chain you show later is
+  shorter than the hash you published, someone cut it.
+- **Who holds the keys.** A key proves continuity, not a person. To tie an agent to you, publish
+  its public identity (it is in every export) in your profile or repository before you need it.
+- **That keys were not copied.** See the next section.
+- **That the action really happened.** An event records what the assistant said it decided or
+  did. It is evidence of a record, not of the world.
+
+This server gives no legal advice and makes no compliance claim. What a record is worth to an
+auditor or a court is for them to decide.
+
+## Keys: read this once
+
+Keys and events live under `~/.aiss/agents/<agent>/` (for an `agent_id` that contains a dot, the
+folder name is `x-` followed by a hash).
+
+**By default the private keys are stored unencrypted**, with owner-only permissions where the
+platform supports them. Anyone who can read that folder can sign as that agent. Every stamp
+answer says `"key_protection": "none"` and carries a `key_warning`.
+
+To encrypt keys at rest (scrypt, AES-256-GCM), set `PIQRYPT_KEY_PASSPHRASE` (8 characters or
+more) **before the agent is created**, in the `env` block of the client configuration:
+
+```json
+{
+  "mcpServers": {
+    "piqrypt": {
+      "command": "npx",
+      "args": ["-y", "@piqrypt/mcp-server@latest"],
+      "env": { "PIQRYPT_KEY_PASSPHRASE": "a long phrase only you know" }
+    }
+  }
+}
 ```
 
-## Environment variables
-
-| Variable | Purpose |
-|----------|---------|
-| `PIQRYPT_KEY_PASSPHRASE` | Passphrase (8 characters or more). When set, new agent keys are encrypted on disk and the same value is needed to use them. Read from the environment only, never from tool arguments. |
-| `PIQRYPT_PYTHON` | Python interpreter to use. Used only if it already has `aiss-standard` 2.1.0 or later with a working post-quantum backend; otherwise the dedicated environment is used. |
-| `PIQRYPT_MCP_HOME` | Folder of the dedicated Python environment. Default: `~/.piqrypt-mcp` (the environment is `venv` inside it). |
-
-## First run
-
-If `PIQRYPT_PYTHON` does not point to a ready interpreter, the first tool call creates
-`~/.piqrypt-mcp/venv` and runs `pip install "aiss-standard[post-quantum-native]>=2.1.0,<3"`
-in it. Progress is written to stderr, the step is capped at 5 minutes, and if it fails the
-tool error shows the exact commands to run by hand. `--setup` does the same and exits.
+It protects against someone copying the key folder. It does not protect against someone who can
+read your client configuration, where the passphrase is written. The passphrase does not apply to
+an agent created without one: use a new `agent_id`. It is read from the environment only, never
+from tool arguments. (The full PiQrypt command line uses a different variable,
+`PIQRYPT_PASSPHRASE`; the two are not interchangeable.)
 
 ## Tools
 
@@ -94,7 +188,7 @@ tool error shows the exact commands to run by hand. `--setup` does the same and 
 |------|--------------|
 | `piqrypt_stamp_event` | Records an event for an `agent_id`. The first event starts the chain, later ones chain automatically. |
 | `piqrypt_verify_chain` | Verifies events with the agent's public keys and reports the first failing event. |
-| `piqrypt_export_audit` | Exports an agent's events, public keys and a verification summary as JSON. |
+| `piqrypt_export_audit` | Exports an agent's events, public keys and a verification summary as a JSON file. |
 | `piqrypt_search_events` | Searches stored events, newest first. |
 
 ### `piqrypt_stamp_event`
@@ -107,8 +201,8 @@ tool error shows the exact commands to run by hand. `--setup` does the same and 
 
 Returns `agent_id`, `event_hash`, `previous_hash`, `position` (1 for the first event),
 `algorithm` (`AISS-2.1 Ed25519 + ML-DSA-65`), `key_protection` (`none` or `encrypted`), a
-`key_warning` text whenever `key_protection` is `none`, and the signed `event`. Stamping is serialized by a cross-process lock, so several clients can write
-to the same agent safely.
+`key_warning` text whenever `key_protection` is `none`, and the signed `event`. Stamping is
+serialized by a cross-process lock, so several clients can write to the same agent safely.
 
 ### `piqrypt_verify_chain`
 
@@ -129,11 +223,13 @@ carries a note that it proves no continuity.
 - `certified`, `output_format`: accepted for compatibility. The answer always has
   `certified: false`.
 
-The archive (events, public keys, verification summary) is always written to
-`~/.aiss/exports/<agent>-<UTC timestamp>.json` (file mode 0600 where the platform honours it)
-and the answer returns `path`, `events_count` and `chain_verification`. The `archive` itself is
-also returned inline only when it is 64 KiB or less. Asking for `certified: true` or `pqz` returns the JSON archive plus a
-  `note`: certified exports and `.pqz` archives belong to the full PiQrypt edition.
+The archive (events, public keys, identity document, verification summary) is always written to
+`~/.aiss/exports/<agent>-<UTC timestamp>.json` (file mode 0600 where the platform honours it;
+for an `agent_id` that contains a dot, the file name starts with `x-` and a hash instead of the
+name) and the answer returns `path`, `events_count` and `chain_verification`. The `archive` itself is
+also returned inline only when it is 64 KiB or less. Asking for `certified: true` or `pqz`
+returns the JSON archive plus a `note`: certified exports and `.pqz` archives belong to the full
+PiQrypt edition.
 
 ### `piqrypt_search_events`
 
@@ -147,29 +243,29 @@ also returned inline only when it is 64 KiB or less. Asking for `certified: true
 The answer is capped at 512 KiB: results beyond it are left out and `truncated` is `true`
 (`total_matches` still counts every match).
 
-## Where keys and events are stored
+## Environment variables
 
-Under `~/.aiss/agents/<agent>/` (the AISS standard's own location). Nothing is written to
-`~/.piqrypt`.
+| Variable | Purpose |
+|----------|---------|
+| `PIQRYPT_KEY_PASSPHRASE` | Encrypts new agent keys on disk (see above). Read from the environment only. |
+| `PIQRYPT_PYTHON` | Python interpreter to use. Used only if it already has `aiss-standard` 2.1.0 or later with a working post-quantum backend; otherwise the dedicated environment is used. |
+| `PIQRYPT_MCP_HOME` | Folder of the dedicated Python environment. Default: `~/.piqrypt-mcp` (the environment is `venv` inside it). |
 
-**Keys are not encrypted unless `PIQRYPT_KEY_PASSPHRASE` is set when the agent is created.**
-Without it, the private keys are stored in clear in the agent folder, with owner-only
-permissions where the platform supports them (on Windows they rely on the folder's user
-permissions). Every stamp answer for such an agent says `"key_protection": "none"` and carries
-a `key_warning` text, and the warning is also written to the server's stderr. Anyone who can
-read that folder can sign as that agent. With the passphrase set at creation, both keys are
-encrypted at rest (scrypt, AES-256-GCM) and a wrong passphrase is refused. The passphrase does
-not apply to an agent created without one: its keys stay unencrypted even if the variable is
-set later, and the `key_warning` says so. There is no automatic migration; use a new
-`agent_id` to get encrypted keys. The server logs no payload, key or passphrase.
+## First run
 
-## Free edition: what is and is not included
+If `PIQRYPT_PYTHON` does not point to a ready interpreter, the first tool call creates
+`~/.piqrypt-mcp/venv` and runs `pip install "aiss-standard[post-quantum-native]>=2.1.0,<3"`
+in it. Progress is written to stderr, the step is capped at 5 minutes, and if it fails the
+tool error shows the exact commands to run by hand. `--setup` does the same and exits.
 
-Included: hybrid Ed25519 + ML-DSA-65 signing, hash chaining, local keys, verification,
-search, uncertified JSON export, the open standard.
+## Free edition and the full PiQrypt
 
-Not included: certified exports, `.pqz` archives, trusted timestamps (RFC 3161), and the
-Vigil and TrustGate products. Those belong to the full [PiQrypt](https://piqrypt.com) edition.
+Included here: hybrid Ed25519 + ML-DSA-65 signing, hash chaining, local keys, verification,
+search, JSON export, the open standard, the instruction profiles.
+
+Not included: certified exports, `.pqz` archives, third-party timestamps (RFC 3161), and the
+Vigil and TrustGate products for supervising fleets of agents. Those belong to the full
+[PiQrypt](https://piqrypt.com) edition.
 
 ## Security notes
 
@@ -177,12 +273,17 @@ Vigil and TrustGate products. Those belong to the full [PiQrypt](https://piqrypt
   JSON on stdin and the answer comes back as JSON on stdout.
 - The Node server never reads a key; signing happens in the Python process.
 - `agent_id` becomes a folder name, so it is validated strictly.
-- Versions 1.5.0 to 1.5.8 passed tool arguments to a shell. Upgrade to 1.6.0.
+- The server logs no payload, key or passphrase.
+- **Versions 1.4.0 to 1.5.8 passed tool arguments to a shell** (command injection). Upgrade to
+  1.5.9 or later; use the current version.
 
 ## Troubleshooting
 
-- **First call is slow or fails:** run `npx -y @piqrypt/mcp-server --setup` and read the
+- **First call is slow or fails:** run `npx -y @piqrypt/mcp-server@latest --setup` and read the
   messages. It prints the commands to run by hand if the automatic step cannot work.
+- **The client takes a minute to show the tools, or reports a certificate error:** see the
+  global install in the Windows section above.
+- **An old behaviour after an update:** your client is running a cached copy. Use `@latest`.
 - **No Python found:** install Python 3.9 or later, or set `PIQRYPT_PYTHON`.
 - **"wrong passphrase" or "keys are encrypted":** the agent was created with
   `PIQRYPT_KEY_PASSPHRASE`; give the same value.

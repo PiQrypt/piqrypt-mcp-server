@@ -2,6 +2,29 @@
 
 All notable changes to the PiQrypt MCP Server will be documented in this file.
 
+## [1.7.0] - 2026-12-08
+
+### Added
+- Instruction profiles in `instructions/` (`dev`, `publish`, `deliverable`, `agent-service`) with a
+  guide to adapt them: when to sign, what an event contains, what never to store
+- `--report <agent_id>`: writes a self-contained HTML page of an agent's chain and its verification
+  result under `~/.aiss/reports/` and opens it (`--no-open` prints the path only)
+- README rewritten: what it does in 30 seconds, what a valid chain does and does not prove, key
+  handling, Windows and antivirus notes, global install alternative, `@latest` guidance
+
+### Changed
+- Stamp answers and stored events no longer carry the unsigned `trusted_timestamp: pending`
+  placeholder: the free edition has no third-party timestamp, so it could only mislead. Events
+  signed by earlier versions that carry it still verify. The description of
+  `piqrypt_stamp_event` states that the time is the machine's clock.
+- The engine's `[AISS] Event signed (hash: …)` line, whose five characters were a prefix of the
+  event's nonce and not of its hash, is replaced on stderr by one line giving the position and the
+  first 12 characters of the event hash
+- `SKILL.md` rewritten: it still described an Apache-2.0 licence, Ed25519 only and regulatory
+  claims that this package does not make (it is not part of the npm package)
+- The security note now says versions 1.4.0 to 1.5.8 passed tool arguments to a shell
+- `instructions/` is included in the npm package
+
 ## [1.6.0] - 2026-12-07
 
 ### Added
