@@ -126,7 +126,13 @@ npx -y @piqrypt/mcp-server@latest --report deploy-bot
 
 Writes one self-contained HTML page (no network, no script) with the chain of events, the result
 of the verification and the hash of the latest event, and opens it. Add `--no-open` to only print
-its path. Pages are saved under `~/.aiss/reports/`.
+its path. Pages are saved under `~/.aiss/reports/`. Each page is a snapshot of the chain at that
+moment: run the command again to see the events added since.
+
+The page comes from this command, not from one of the four tools, so an assistant that only has the
+PiQrypt tools (a plain chat window, for example) cannot open it. An assistant that can run shell
+commands, such as a coding agent in a terminal, can: ask it to run the command above with your agent
+id. Otherwise run it yourself in a terminal, or double-click a saved page.
 <!-- REPORT-END -->
 
 ## What a valid chain proves, and what it does not
