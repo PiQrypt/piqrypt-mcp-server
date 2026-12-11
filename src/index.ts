@@ -15,6 +15,10 @@
  *   npx @piqrypt/mcp-server --setup    prepare the Python engine, then exit
  *   npx @piqrypt/mcp-server --report <agent_id> [--no-open]
  *                                      write an HTML page of an agent's chain, then exit
+ *   npx @piqrypt/mcp-server --protect <agent_id>
+ *   npx @piqrypt/mcp-server --backup-secret <agent_id>     (interactive terminal only)
+ *   npx @piqrypt/mcp-server --restore-secret <agent_id>    (interactive terminal only)
+ *                                      encrypt the keys of an agent that has them in clear, then exit
  */
 
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
@@ -27,8 +31,12 @@ import {
 import { readFileSync } from 'fs';
 import { fileURLToPath } from 'url';
 import { dirname, join } from 'path';
-import { callBridge, resolvePython, probe, ENGINE_SPEC } from './python-env.js';
+import {
+  callBridge, resolvePython, probe, installKeyring, venvPython, ENGINE_SPEC, KEYRING_SPEC,
+} from './python-env.js';
 import { runReport } from './report.js';
+import { runProtect } from './protect.js';
+import { runBackupSecret, runRestoreSecret } from './secret.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -47,7 +55,7 @@ const PACKAGE_VERSION: string = JSON.parse(
 const tools: Tool[] = [
   {
     name: 'piqrypt_stamp_event',
-    description: 'Record an agent decision as a signed, hash-chained event. Each event is signed with hybrid Ed25519 + ML-DSA-65 (a FIPS 204 algorithm) and linked to the previous event of the same agent_id; the first event of an agent starts its chain. Keys are generated and kept locally. Returns the event hash, its position in the chain and whether the keys are encrypted at rest; when they are not, the answer carries a key_warning. The recorded time is this machine\'s clock; the free edition has no third-party timestamp.',
+    description: 'Record an agent decision as a signed, hash-chained event. Each event is signed with hybrid Ed25519 + ML-DSA-65 (a FIPS 204 algorithm) and linked to the previous event of the same agent_id; the first event of an agent starts its chain. Keys are generated and kept locally, encrypted at rest: the secret that opens them is kept in this machine\'s OS keystore, or comes from PIQRYPT_KEY_PASSPHRASE when it is set. A new agent is refused when neither is available, unless PIQRYPT_UNSAFE_ALLOW_CLEAR_KEYS=1 stores its keys unencrypted. Returns the event hash, its position in the chain, whether the keys are encrypted at rest (key_protection) and where their secret is kept (key_source: os-keystore, env or none); when the keys are not encrypted, the answer carries a key_warning. The recorded time is this machine\'s clock; the free edition has no third-party timestamp.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -254,9 +262,23 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
 async function setup(): Promise<void> {
   try {
     const python = await resolvePython();
-    const info = await probe(python);
+    let info = await probe(python);
     console.log(
       `PiQrypt engine ready: ${python} (aiss-standard ${info?.version}, backend ${info?.backend})`);
+    if (!info?.keyring) {
+      if (python === venvPython()) {
+        const failed = await installKeyring(python, 5 * 60 * 1000);
+        if (failed) console.error(`Could not install ${KEYRING_SPEC} (${failed}).`);
+        info = await probe(python);
+      }
+    }
+    if (info?.keyring) {
+      console.log(`OS keystore support: keyring ${info.keyring}`);
+    } else {
+      console.log(
+        'OS keystore support: not available (keyring is not installed in this Python environment). ' +
+        'New agents then need PIQRYPT_KEY_PASSPHRASE.');
+    }
   } catch (error: any) {
     console.error(`PiQrypt setup failed: ${error.message}`);
     console.error(`Expected engine: pip install "${ENGINE_SPEC}"`);
@@ -279,6 +301,24 @@ async function main() {
       bridge: PYTHON_BRIDGE,
       version: PACKAGE_VERSION,
     });
+    return;
+  }
+  const protectAt = process.argv.indexOf('--protect');
+  if (protectAt >= 0) {
+    // Terminal only, not an MCP tool: encrypts an agent's keys in place, then exits.
+    process.exitCode = await runProtect(process.argv.slice(protectAt + 1), { bridge: PYTHON_BRIDGE });
+    return;
+  }
+  const backupAt = process.argv.indexOf('--backup-secret');
+  if (backupAt >= 0) {
+    // Terminal only, not an MCP tool: prints the keystore secret of an agent, once.
+    process.exitCode = await runBackupSecret(process.argv.slice(backupAt + 1), { bridge: PYTHON_BRIDGE });
+    return;
+  }
+  const restoreAt = process.argv.indexOf('--restore-secret');
+  if (restoreAt >= 0) {
+    // Terminal only, not an MCP tool: stores a saved secret in this machine's keystore.
+    process.exitCode = await runRestoreSecret(process.argv.slice(restoreAt + 1), { bridge: PYTHON_BRIDGE });
     return;
   }
   const transport = new StdioServerTransport();

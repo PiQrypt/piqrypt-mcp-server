@@ -32,8 +32,8 @@ legal advice and makes no compliance claim.
 - Never put secrets or personal data in a payload. Never invent a hash.
 - Answer "what did you do" from `piqrypt_search_events` followed by `piqrypt_verify_chain`.
 - Say the limits: timestamps are the machine's clock, deleting the latest events cannot be detected
-  from the chain alone, and keys are unencrypted unless `PIQRYPT_KEY_PASSPHRASE` was set when the
-  agent was created.
+  from the chain alone, and keys of agents created by earlier versions may be unencrypted (the
+  stamp answer says `key_protection`).
 
 Ready-made instruction profiles: https://github.com/PiQrypt/piqrypt-mcp-server/tree/main/instructions
 

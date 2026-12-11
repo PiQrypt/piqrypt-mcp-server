@@ -14,12 +14,16 @@ Signing uses the open AISS standard (aiss-standard >= 2.1.0): one hybrid AISS-2.
 identity (Ed25519 + ML-DSA-65) per agent_id, stored under ~/.aiss, and a hash chain
 appended under a cross-process lock.
 
-Keys: when PIQRYPT_KEY_PASSPHRASE is set while an agent is created, both private keys are
-encrypted on disk (scrypt + AES-256-GCM, done by the standard). Otherwise they are stored in
-clear in the agent folder (mode 0600 where the platform honours it). The passphrase applies
-only to agents created while it is set: an agent created without one keeps its clear keys
-even if the variable is set later (no automatic migration). Every stamp answer for such an
-agent says "key_protection": "none" and carries a "key_warning" text.
+Keys: both private keys of a new agent are encrypted on disk (scrypt + AES-256-GCM, done by
+the standard). The secret that opens them comes, in this order, from PIQRYPT_KEY_PASSPHRASE
+(key_source "env"), else from a random secret kept in the OS keystore through the Python
+package keyring (key_source "os-keystore"; its entry name is recorded in the agent marker,
+which is written before the secret). When neither is available the agent is not created,
+unless PIQRYPT_UNSAFE_ALLOW_CLEAR_KEYS=1, which stores the keys in clear in the agent folder
+(mode 0600 where the platform honours it; key_source "none"). Existing agents are never
+changed implicitly: an agent with clear keys keeps them, and says so in every stamp answer
+("key_protection": "none" and a "key_warning" text), until "--protect <agent_id>" encrypts it
+in place. An agent created by 1.7.0 with the environment passphrase keeps opening with it.
 
 stderr (forwarded by the Node server) carries the engine's warnings and errors, agent folder
 paths, one "stamped agent=... position=... hash=..." line per stamp and the key warning. No
@@ -28,11 +32,16 @@ payload, key or passphrase is written to it.
 
 import base64
 import hashlib
+import hmac
 import json
 import os
 import re
+import secrets
 import sys
+import threading
 import time
+import unicodedata
+import uuid
 
 # ── stdout is reserved for the single JSON response ──────────────────────────
 # Library output written to fd 1 (Python level or C level) is sent to stderr.
@@ -61,13 +70,21 @@ RESERVED_NAMES = {"CON", "PRN", "AUX", "NUL"} | {"COM%d" % i for i in range(1, 1
 
 MARKER_FILE = "bridge_agent.json"
 CLEAR_KEY_FILE = "private_hybrid.key.json"
+UNSAFE_ENV = "PIQRYPT_UNSAFE_ALLOW_CLEAR_KEYS"
+KEYSTORE_SERVICE = "piqrypt-mcp-server"
+KEYSTORE_TIMEOUT = 10.0  # seconds, for every keystore call (some backends wait for the user)
+KEYSTORE_USER_RE = re.compile(r"[A-Za-z0-9_-]{1,64}:[0-9a-f]{32}")
+MIN_SECRET_CHARS = 8
+SOURCE_ENV, SOURCE_KEYSTORE, SOURCE_NONE = "env", "os-keystore", "none"
 KEY_WARNING_NO_PASSPHRASE = (
-    "This agent's private keys are stored unencrypted. Set PIQRYPT_KEY_PASSPHRASE before "
-    "creating agents to encrypt them."
+    "This agent's private keys are stored unencrypted. Run piqrypt-mcp-server --protect "
+    "<agent_id> (or npx -y @piqrypt/mcp-server --protect <agent_id> if you start the server "
+    "with npx) to encrypt them."
 )
 KEY_WARNING_CREATED_CLEAR = (
-    "This agent was created without a passphrase: its keys stay unencrypted and "
-    "PIQRYPT_KEY_PASSPHRASE does not apply to it. Use a new agent_id to get encrypted keys."
+    "This agent was created with PIQRYPT_UNSAFE_ALLOW_CLEAR_KEYS set: its keys are stored "
+    "unencrypted. Run piqrypt-mcp-server --protect <agent_id> (or npx -y @piqrypt/mcp-server "
+    "--protect <agent_id> if you start the server with npx) to encrypt them."
 )
 CERTIFIED_NOTE = (
     "Certified exports and .pqz archives belong to the full PiQrypt edition. "
@@ -103,12 +120,16 @@ def _load_engine():
         from aiss import agent_registry, statefile
         from aiss.chain import compute_event_hash
         from aiss.crypto import dilithium
+        from aiss.crypto import ed25519
         from aiss.exceptions import InvalidChainError
         from aiss.identity import (
             create_agent_identity, derive_agent_id_aiss21, export_identity_aiss21,
             generate_keypair, load_agent_pq_key,
         )
-        from aiss.key_store import load_encrypted_key
+        from aiss.key_store import (
+            load_encrypted_key, load_encrypted_pq_key, save_encrypted_key,
+            save_encrypted_pq_key,
+        )
         from aiss.memory import load_events, store_event
         from aiss.stamp_aiss2 import (
             stamp_event_aiss2_hybrid, stamp_genesis_event_aiss2_hybrid, verify_aiss2_hybrid,
@@ -133,6 +154,10 @@ def _load_engine():
         "export_identity_aiss21": export_identity_aiss21,
         "generate_keypair": generate_keypair, "load_agent_pq_key": load_agent_pq_key,
         "load_encrypted_key": load_encrypted_key,
+        "load_encrypted_pq_key": load_encrypted_pq_key,
+        "save_encrypted_key": save_encrypted_key,
+        "save_encrypted_pq_key": save_encrypted_pq_key,
+        "ed_sign": ed25519.sign, "ed_verify": ed25519.verify,
         "load_events": load_events, "store_event": store_event,
         "stamp_event": stamp_event_aiss2_hybrid,
         "stamp_genesis": stamp_genesis_event_aiss2_hybrid,
@@ -193,9 +218,136 @@ def _check_marker(agent_dir, label):
             )
 
 
-def _write_marker(agent_dir, label):
-    _engine()["statefile"].atomic_write_json(
-        agent_dir / MARKER_FILE, {"agent_id": label, "format": 1}, mode=0o600)
+def _read_marker(agent_dir):
+    """The marker as a dict, or None when the agent folder has none."""
+    marker = agent_dir / MARKER_FILE
+    if not marker.exists():
+        return None
+    try:
+        data = json.loads(marker.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        raise BridgeError("unreadable agent marker file in the agent folder")
+    if not isinstance(data, dict):
+        raise BridgeError("unreadable agent marker file in the agent folder")
+    return data
+
+
+def _write_marker(agent_dir, label, extra=None):
+    """Write the marker atomically. 1.7.0 reads only agent_id, so added fields are harmless."""
+    data = {"agent_id": label, "format": 1}
+    for key, value in (extra or {}).items():
+        if value is not None:
+            data[key] = value
+    _engine()["statefile"].atomic_write_json(agent_dir / MARKER_FILE, data, mode=0o600)
+
+
+def _set_marker(agent_dir, label, **changes):
+    """Change marker fields (a None value removes the field), keeping the others."""
+    data = _read_marker(agent_dir) or {"agent_id": label, "format": 1}
+    for key, value in changes.items():
+        if value is None:
+            data.pop(key, None)
+        else:
+            data[key] = value
+    _engine()["statefile"].atomic_write_json(agent_dir / MARKER_FILE, data, mode=0o600)
+
+
+# ── OS keystore (Python package keyring) ─────────────────────────────────────
+
+class KeystoreUnavailable(Exception):
+    """The keystore cannot be used; the message is safe to show (it never holds a secret)."""
+
+
+def _keystore_run(fn, *args):
+    """Run one keystore call in a daemon thread, bounded by KEYSTORE_TIMEOUT. Every failure,
+    including a timeout (some backends wait for the user), is reported as unavailable."""
+    box = {}
+
+    def work():
+        try:
+            box["value"] = fn(*args)
+        except BaseException as exc:  # noqa: BLE001 - any failure means "unavailable"
+            box["error"] = exc
+
+    thread = threading.Thread(target=work, name="keystore", daemon=True)
+    thread.start()
+    thread.join(KEYSTORE_TIMEOUT)
+    if thread.is_alive():
+        raise KeystoreUnavailable(
+            "the keystore did not answer within %d seconds" % int(KEYSTORE_TIMEOUT))
+    error = box.get("error")
+    if error is not None:
+        if isinstance(error, KeystoreUnavailable):
+            raise error
+        raise KeystoreUnavailable("the keystore failed (%s)" % type(error).__name__)
+    return box.get("value")
+
+
+def _keyring_module():
+    try:
+        import keyring
+    except ImportError:
+        raise KeystoreUnavailable(
+            "the Python package keyring is not installed in this environment "
+            "(run: piqrypt-mcp-server --setup)")
+    backend = keyring.get_keyring()
+    module = type(backend).__module__
+    if module.startswith("keyring.backends.fail") or module.startswith("keyring.backends.null"):
+        raise KeystoreUnavailable("no usable keystore backend on this machine")
+    return keyring
+
+
+def _keystore_probe():
+    """Raise KeystoreUnavailable unless a real keystore backend can be used."""
+    _keystore_run(_keyring_module)
+
+
+def _ks_get(user):
+    return _keystore_run(lambda: _keyring_module().get_password(KEYSTORE_SERVICE, user))
+
+
+def _ks_set(user, secret):
+    _keystore_run(lambda: _keyring_module().set_password(KEYSTORE_SERVICE, user, secret))
+
+
+def _ks_delete(user):
+    """True when the entry is gone (deleted, or never there). KeystoreUnavailable when unsure."""
+    def go():
+        kr = _keyring_module()
+        try:
+            kr.delete_password(KEYSTORE_SERVICE, user)
+        except Exception as exc:  # noqa: BLE001
+            if type(exc).__name__ != "PasswordDeleteError":
+                raise
+        return kr.get_password(KEYSTORE_SERVICE, user) is None
+    return bool(_keystore_run(go))
+
+
+def _same_secret(a, b):
+    return isinstance(a, str) and isinstance(b, str) \
+        and hmac.compare_digest(a.encode("utf-8"), b.encode("utf-8"))
+
+
+def _new_keystore_secret(storage):
+    """A random secret and a unique entry name: two data homes never share an entry."""
+    return secrets.token_urlsafe(32), "%s:%s" % (storage, uuid.uuid4().hex)
+
+
+def _marker_user(marker, storage):
+    user = marker.get("keystore_user") if marker else None
+    if not isinstance(user, str) or not KEYSTORE_USER_RE.fullmatch(user) \
+            or not user.startswith(storage + ":"):
+        raise BridgeError("the agent marker holds an invalid keystore entry name")
+    return user
+
+
+def _check_env_secret(secret):
+    """Same minimum as the engine for a hybrid identity: not blank, 8 characters (NFKC)."""
+    if not secret.strip():
+        raise BridgeError("%s is blank" % PASSPHRASE_ENV)
+    if len(unicodedata.normalize("NFKC", secret)) < MIN_SECRET_CHARS:
+        raise BridgeError(
+            "%s must have at least %d characters" % (PASSPHRASE_ENV, MIN_SECRET_CHARS))
 
 
 # ── identity ─────────────────────────────────────────────────────────────────
@@ -234,69 +386,275 @@ def _check_identity_binding(identity):
     return ed, pq
 
 
-def _create_identity(label, storage):
+def _enc_paths(agent_dir):
+    return [agent_dir / "private.key.enc", agent_dir / "private_pq.key.enc"]
+
+
+def _unlink_quiet(path):
+    try:
+        os.unlink(str(path))
+    except OSError:
+        pass
+
+
+def _has_stored_events(agent_dir):
+    """Chains live in <agent>/events/plain/YYYY-MM.json (and events/encrypted/ in the full
+    edition). Any entry there counts as stored events: the check errs on the side of keeping."""
+    for sub in ("plain", "encrypted"):
+        folder = agent_dir / "events" / sub
+        try:
+            if folder.is_dir() and any(folder.iterdir()):
+                return True
+        except OSError:
+            return True
+    return False
+
+
+def _create_with_engine(label, storage, agent_dir, secret):
+    """Encrypted keys under a secret given by the caller (environment, or generated)."""
+    try:
+        _engine()["create_agent_identity"](storage, passphrase=secret, hybrid=True)
+    except ValueError as exc:
+        raise BridgeError("cannot create the identity: %s" % exc)
+
+
+def _create_clear(label, storage, agent_dir):
+    """Keys in clear: only with PIQRYPT_UNSAFE_ALLOW_CLEAR_KEYS=1 (same files as 1.7.0)."""
     e = _engine()
-    agent_dir = _agent_dir(storage)
-    passphrase = _passphrase()
-    if passphrase:
-        try:
-            e["create_agent_identity"](storage, passphrase=passphrase, hybrid=True)
-        except ValueError as exc:
-            raise BridgeError("cannot create the identity: %s" % exc)
+    priv, pub = e["generate_keypair"]()
+    priv_pq, pub_pq = e["dilithium"].generate_keypair()
+    agent_id = e["derive_agent_id_aiss21"](pub, pub_pq)
+    identity = e["export_identity_aiss21"](agent_id, pub, pub_pq)
+    agent_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(str(agent_dir), 0o700)
+    except OSError:
+        pass
+    sf = e["statefile"]
+    sf.atomic_write_json(agent_dir / CLEAR_KEY_FILE, {
+        "format": "piqrypt-mcp-clear-hybrid-1",
+        "ed25519": _b64(bytes(priv)),
+        "ml_dsa_65": _b64(bytes(priv_pq)),
+    }, mode=0o600)
+    sf.atomic_write_json(agent_dir / "identity.json", identity, mode=0o644)
+    e["agent_registry"].register_agent(storage, agent_id, tier="free")
+    _write_marker(agent_dir, label, {"key_source": SOURCE_NONE})
+
+
+def _recover_interrupted_creation(label, storage, agent_dir):
+    """An earlier keystore creation of this agent was cut short (marker with a keystore entry
+    name, no identity.json). Remove its leftovers, but never an agent that has signed anything:
+    with stored events, or when the keystore cannot confirm the removal, change nothing."""
+    marker = _read_marker(agent_dir)
+    if not marker or marker.get("key_source") != SOURCE_KEYSTORE or "keystore_user" not in marker:
+        return
+    if _has_identity(agent_dir):
+        return  # a complete (or unreadable) identity: the caller opens it or reports it
+    if _has_stored_events(agent_dir):
+        raise BridgeError(
+            "an earlier creation of this agent was interrupted, but events are already stored "
+            "for it: nothing was changed. Choose another agent_id, or inspect the agent folder "
+            "before deleting anything")
+    user = _marker_user(marker, storage)
+    try:
+        gone = _ks_delete(user)
+    except KeystoreUnavailable as exc:
+        gone = False
+        why = str(exc)
     else:
-        priv, pub = e["generate_keypair"]()
-        priv_pq, pub_pq = e["dilithium"].generate_keypair()
-        agent_id = e["derive_agent_id_aiss21"](pub, pub_pq)
-        identity = e["export_identity_aiss21"](agent_id, pub, pub_pq)
-        agent_dir.mkdir(parents=True, exist_ok=True)
+        why = "the entry is still there"
+    if not gone:
+        raise BridgeError(
+            "an earlier creation of this agent was interrupted and its keystore entry could not "
+            "be removed (%s): nothing was changed. Make the keystore available and retry" % why)
+    for path in _enc_paths(agent_dir):
+        _unlink_quiet(path)
+        _unlink_quiet(path.parent / (path.name + ".tmp"))
+    _unlink_quiet(agent_dir / MARKER_FILE)
+    _log("removed the leftovers of an interrupted creation of agent %s" % label)
+
+
+def _cleanup_failed_creation(agent_dir, user, remove_keys, created_dir):
+    """Undo a failed keystore creation. The marker is the pointer to the entry: it is removed
+    only once the entry is confirmed gone."""
+    try:
+        gone = _ks_delete(user)
+    except KeystoreUnavailable:
+        gone = False
+    if not gone:
+        _log("could not remove the keystore entry %s: the agent marker keeps it, and the next "
+             "attempt removes it" % user)
+        return
+    if remove_keys:
+        for path in _enc_paths(agent_dir):
+            _unlink_quiet(path)
+            _unlink_quiet(path.parent / (path.name + ".tmp"))
+    _unlink_quiet(agent_dir / MARKER_FILE)
+    if created_dir:
         try:
-            os.chmod(str(agent_dir), 0o700)
+            agent_dir.rmdir()
         except OSError:
             pass
-        sf = e["statefile"]
-        sf.atomic_write_json(agent_dir / CLEAR_KEY_FILE, {
-            "format": "piqrypt-mcp-clear-hybrid-1",
-            "ed25519": _b64(bytes(priv)),
-            "ml_dsa_65": _b64(bytes(priv_pq)),
-        }, mode=0o600)
-        sf.atomic_write_json(agent_dir / "identity.json", identity, mode=0o644)
-        e["agent_registry"].register_agent(storage, agent_id, tier="free")
-    _write_marker(agent_dir, label)
-    return _read_identity(agent_dir)
 
 
-def _load_private_keys(agent_dir, storage):
-    """Return (ed25519 private, ML-DSA-65 private, key_protection)."""
+def _create_with_keystore(label, storage, agent_dir):
+    """Encrypted keys whose random secret lives in the OS keystore. Returns None when the agent
+    is created, or the reason (a safe text) when the keystore proved unusable: nothing is left
+    behind then, except the marker's pointer when the entry could not be removed.
+
+    Order: marker (names the entry) -> secret stored and read back -> identity. The marker
+    comes first so that no instant exists with a secret that no file points to; the identity
+    comes last because its file is written last by the engine, so its presence means complete."""
     e = _engine()
-    encrypted = (agent_dir / "private.key.enc").exists() \
-        and (agent_dir / "private_pq.key.enc").exists()
-    if encrypted:
+    pre_existing_keys = any(p.exists() for p in _enc_paths(agent_dir))
+    created_dir = not agent_dir.exists()
+    secret, user = _new_keystore_secret(storage)
+    try:
+        if _ks_get(user) is not None:
+            raise KeystoreUnavailable("the keystore already holds an entry of this name")
+    except KeystoreUnavailable as exc:
+        _log("keystore not used: %s" % exc)
+        return str(exc)
+    agent_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(str(agent_dir), 0o700)
+    except OSError:
+        pass
+    _write_marker(agent_dir, label, {"key_source": SOURCE_KEYSTORE, "keystore_user": user})
+    try:
+        _ks_set(user, secret)
+        if not _same_secret(_ks_get(user), secret):
+            raise KeystoreUnavailable("the keystore did not return the secret it was given")
+    except KeystoreUnavailable as exc:
+        _log("keystore not used: %s" % exc)
+        _cleanup_failed_creation(agent_dir, user, False, created_dir)
+        return str(exc)
+    try:
+        _create_with_engine(label, storage, agent_dir, secret)
+    except BaseException as exc:
+        # The engine ignores errors while removing its own files: when identity.json is still
+        # there, the agent is complete and its secret must stay.
+        if _has_identity(agent_dir):
+            if isinstance(exc, Exception) and not isinstance(exc, BridgeError):
+                raise BridgeError(
+                    "the identity was written but an error followed (%s); the marker and the "
+                    "keystore entry were kept, so stamping again continues with this agent"
+                    % type(exc).__name__)
+            raise
+        _cleanup_failed_creation(agent_dir, user, not pre_existing_keys, created_dir)
+        raise
+    return None
+
+
+def _create_identity(label, storage):
+    """A new agent never gets clear keys by default. Secret for its keys, in this order:
+    a. PIQRYPT_KEY_PASSPHRASE; b. a random secret in the OS keystore; c. refuse (or clear
+    keys when PIQRYPT_UNSAFE_ALLOW_CLEAR_KEYS=1)."""
+    agent_dir = _agent_dir(storage)
+    _recover_interrupted_creation(label, storage, agent_dir)
+    env_secret = _passphrase()
+    if env_secret:
+        _create_with_engine(label, storage, agent_dir, env_secret)
+        _write_marker(agent_dir, label, {"key_source": SOURCE_ENV})
+        return _read_identity(agent_dir)
+    why = ""
+    try:
+        _keystore_probe()
+        reason = _create_with_keystore(label, storage, agent_dir)
+        if reason is None:
+            return _read_identity(agent_dir)
+        why = " (%s)" % reason
+    except KeystoreUnavailable as exc:
+        why = " (%s)" % exc
+    if os.environ.get(UNSAFE_ENV) == "1":
+        _create_clear(label, storage, agent_dir)
+        return _read_identity(agent_dir)
+    raise BridgeError(
+        "cannot create keys for this agent: no protection is available%s. Choose one: "
+        "set %s to a passphrase of at least %d characters; or make an OS keystore available "
+        "(run piqrypt-mcp-server --setup, and unlock the keystore of this account); or set "
+        "%s=1 to store the keys unencrypted (unsafe)"
+        % (why, PASSPHRASE_ENV, MIN_SECRET_CHARS, UNSAFE_ENV))
+
+
+def _keystore_lost_message(label, why):
+    return (
+        "this agent's keys are protected by the keystore of the machine where they were "
+        "created, and they cannot be opened here: %s. With a saved copy of the secret, run: "
+        "piqrypt-mcp-server --restore-secret %s (or npx -y @piqrypt/mcp-server "
+        "--restore-secret %s); on the original machine, --backup-secret %s prints it"
+        % (why, label, label, label))
+
+
+def _resolve_source(agent_dir, marker):
+    """Which secret opens this agent's keys: "env", "os-keystore" or "none" (clear keys).
+
+    A marker without key_source is an agent of 1.7.0: encrypted files mean the environment
+    passphrase. When the clear file and encrypted files coexist without key_source, a
+    --protect was interrupted: the clear file still works and the encrypted ones are ignored."""
+    enc = all(p.exists() for p in _enc_paths(agent_dir))
+    clear = (agent_dir / CLEAR_KEY_FILE).exists()
+    source = marker.get("key_source") if marker else None
+    pending = bool(marker and marker.get("keystore_user"))
+    if source not in (None, SOURCE_ENV, SOURCE_KEYSTORE, SOURCE_NONE):
+        raise BridgeError("the agent marker holds an unknown key_source")
+    if clear and source in (None, SOURCE_NONE) and (enc or pending):
+        return SOURCE_NONE
+    if enc:
+        return source if source in (SOURCE_ENV, SOURCE_KEYSTORE) else SOURCE_ENV
+    if clear:
+        return SOURCE_NONE
+    raise BridgeError("no private key found for this agent")
+
+
+def _load_private_keys_ex(agent_dir, storage, marker=None):
+    """Return (ed25519 private, ML-DSA-65 private, key_protection, key_source)."""
+    e = _engine()
+    if marker is None:
+        marker = _read_marker(agent_dir)
+    source = _resolve_source(agent_dir, marker)
+    if source == SOURCE_NONE:
+        clear = agent_dir / CLEAR_KEY_FILE
+        try:
+            data = json.loads(clear.read_text(encoding="utf-8"))
+            return _unb64(data["ed25519"], "key"), _unb64(data["ml_dsa_65"], "key"), \
+                "none", SOURCE_NONE
+        except BridgeError:
+            raise
+        except Exception:
+            raise BridgeError("the key file of this agent is unreadable")
+    label = (marker or {}).get("agent_id", "<agent_id>")
+    if source == SOURCE_ENV:
         passphrase = _passphrase()
         if not passphrase:
             raise BridgeError(
                 "this agent's keys are encrypted: set %s to the passphrase used at creation"
                 % PASSPHRASE_ENV
             )
+        wrong = "wrong passphrase: %s does not open this agent's keys" % PASSPHRASE_ENV
+    else:
+        user = _marker_user(marker, storage)
         try:
-            priv = e["load_encrypted_key"](agent_dir / "private.key.enc", passphrase)
-            priv_pq = e["load_agent_pq_key"](storage, passphrase)
-        except Exception as exc:
-            if type(exc).__name__ in ("InvalidPassphraseError", "ValueError"):
-                raise BridgeError(
-                    "wrong passphrase: %s does not open this agent's keys" % PASSPHRASE_ENV
-                )
-            raise BridgeError("cannot read the encrypted keys (%s)" % type(exc).__name__)
-        return bytes(priv), bytes(priv_pq), "encrypted"
-    clear = agent_dir / CLEAR_KEY_FILE
-    if clear.exists():
-        try:
-            data = json.loads(clear.read_text(encoding="utf-8"))
-            return _unb64(data["ed25519"], "key"), _unb64(data["ml_dsa_65"], "key"), "none"
-        except BridgeError:
-            raise
-        except Exception:
-            raise BridgeError("the key file of this agent is unreadable")
-    raise BridgeError("no private key found for this agent")
+            _keystore_probe()
+            passphrase = _ks_get(user)
+        except KeystoreUnavailable as exc:
+            raise BridgeError(_keystore_lost_message(label, "the keystore cannot be used (%s)" % exc))
+        if not passphrase:
+            raise BridgeError(_keystore_lost_message(label, "its secret is not in the keystore"))
+        wrong = _keystore_lost_message(label, "the secret in the keystore does not open the keys")
+    try:
+        priv = e["load_encrypted_key"](agent_dir / "private.key.enc", passphrase)
+        priv_pq = e["load_agent_pq_key"](storage, passphrase)
+    except Exception as exc:
+        if type(exc).__name__ in ("InvalidPassphraseError", "ValueError"):
+            raise BridgeError(wrong)
+        raise BridgeError("cannot read the encrypted keys (%s)" % type(exc).__name__)
+    return bytes(priv), bytes(priv_pq), "encrypted", source
+
+
+def _load_private_keys(agent_dir, storage):
+    """Return (ed25519 private, ML-DSA-65 private, key_protection)."""
+    return _load_private_keys_ex(agent_dir, storage)[:3]
 
 
 # ── chain helpers ────────────────────────────────────────────────────────────
@@ -419,7 +777,8 @@ def cmd_stamp(params):
             identity = _read_identity(agent_dir)
         else:
             identity = _create_identity(label, storage)
-        priv, priv_pq, protection = _load_private_keys(agent_dir, storage)
+        marker = _read_marker(agent_dir)
+        priv, priv_pq, protection, key_source = _load_private_keys_ex(agent_dir, storage, marker)
         crypto_id = identity["agent_id"]
         pub, pub_pq = _check_identity_binding(identity)
 
@@ -461,10 +820,12 @@ def cmd_stamp(params):
         "position": position,
         "algorithm": ALGORITHM,
         "key_protection": protection,
+        "key_source": key_source,
     }
     _log("stamped agent=%s position=%d hash=%s" % (label, position, result["event_hash"][:12]))
     if protection == "none":
-        warning = KEY_WARNING_CREATED_CLEAR if _passphrase() else KEY_WARNING_NO_PASSPHRASE
+        created_clear = bool(marker) and marker.get("key_source") == SOURCE_NONE
+        warning = KEY_WARNING_CREATED_CLEAR if created_clear else KEY_WARNING_NO_PASSPHRASE
         result["key_warning"] = warning
         _log("WARNING: %s" % warning)
     result["event"] = event
@@ -669,8 +1030,316 @@ def cmd_export(params):
     return result
 
 
+# ── protect: encrypt an existing clear-key agent in place ───────────────────
+
+def _read_clear_keys(agent_dir):
+    try:
+        data = json.loads((agent_dir / CLEAR_KEY_FILE).read_text(encoding="utf-8"))
+        return _unb64(data["ed25519"], "key"), _unb64(data["ml_dsa_65"], "key")
+    except BridgeError:
+        raise
+    except Exception:
+        raise BridgeError("the key file of this agent is unreadable")
+
+
+def _protect_temp_paths(agent_dir):
+    """Temporary names under which the encrypted files are written and checked."""
+    return [agent_dir / "private.key.enc.new", agent_dir / "private_pq.key.enc.new"]
+
+
+def _protect_unlink_temps(agent_dir):
+    for path in _protect_temp_paths(agent_dir):
+        _unlink_quiet(path)
+        _unlink_quiet(path.parent / (path.name + ".tmp"))
+
+
+def _protect_secret(storage):
+    """Secret for --protect, in the same order as for a new agent: the environment passphrase
+    (checked against the engine's minimum), else a random secret for the keystore, else refuse.
+    Returns (source, secret, keystore user or None)."""
+    env_secret = _passphrase()
+    if env_secret:
+        _check_env_secret(env_secret)
+        return SOURCE_ENV, env_secret, None
+    try:
+        _keystore_probe()
+    except KeystoreUnavailable as exc:
+        raise BridgeError(
+            "cannot protect this agent: no secret is available (%s). Set %s to a passphrase of "
+            "at least %d characters, or make an OS keystore available (run "
+            "piqrypt-mcp-server --setup, and unlock the keystore of this account)"
+            % (exc, PASSPHRASE_ENV, MIN_SECRET_CHARS))
+    secret, user = _new_keystore_secret(storage)
+    return SOURCE_KEYSTORE, secret, user
+
+
+def _protect_already(label, storage, agent_dir, marker):
+    """The agent already has encrypted keys: report it; finish a half-done --protect by
+    removing a leftover clear key file, after checking that the encrypted keys open."""
+    source = (marker or {}).get("key_source")
+    if source not in (SOURCE_ENV, SOURCE_KEYSTORE):
+        source = SOURCE_ENV
+    removed = False
+    clear_file = agent_dir / CLEAR_KEY_FILE
+    if clear_file.exists():
+        ed_clear, pq_clear = _read_clear_keys(agent_dir)
+        ed, pq, _protection, _src = _load_private_keys_ex(agent_dir, storage, marker)
+        if not (hmac.compare_digest(ed, ed_clear) and hmac.compare_digest(pq, pq_clear)):
+            raise BridgeError(
+                "the encrypted keys do not match the clear key file: nothing was changed")
+        _unlink_quiet(clear_file)
+        removed = not clear_file.exists()
+        if not removed:
+            raise BridgeError("the clear key file could not be deleted: %s" % clear_file)
+        _log("agent %s: removed a leftover clear key file" % label)
+    return {"agent_id": label, "status": "already-protected", "key_source": source,
+            "clear_file_removed": removed}
+
+
+def cmd_protect(params):
+    e = _engine()
+    label = _validate_agent_id(params.get("agent_id"))
+    storage = _storage_name(label)
+    agent_dir = _agent_dir(storage)
+    with _lock(storage):
+        _check_marker(agent_dir, label)
+        if not _has_identity(agent_dir):
+            raise BridgeError("this agent does not exist here: nothing to protect")
+        identity = _read_identity(agent_dir)
+        pub, pub_pq = _check_identity_binding(identity)
+        marker = _read_marker(agent_dir)
+        source_now = (marker or {}).get("key_source")
+        clear_file = agent_dir / CLEAR_KEY_FILE
+        enc = all(p.exists() for p in _enc_paths(agent_dir))
+        if enc and not (clear_file.exists() and source_now in (None, SOURCE_NONE)):
+            return _protect_already(label, storage, agent_dir, marker)
+        if not clear_file.exists():
+            raise BridgeError("no private key found for this agent")
+
+        # Clear keys: they must be readable and sign for the public keys of the identity before
+        # anything else is touched (a throwaway message; nothing is stored).
+        ed_clear, pq_clear = _read_clear_keys(agent_dir)
+        message = b"piqrypt-mcp protect check " + os.urandom(16)
+        ok_ed = e["ed_verify"](pub, message, e["ed_sign"](ed_clear, message))
+        ok_pq = e["dilithium"].verify(pub_pq, message, e["dilithium"].sign(pq_clear, message))
+        if not (ok_ed and ok_pq):
+            raise BridgeError(
+                "the keys do not match the public keys of this agent: nothing was changed")
+
+        # An earlier --protect may have been cut short: its leftovers are removed first
+        # (encrypted files without key_source are ignored by every other command).
+        leftover_user = (marker or {}).get("keystore_user")
+        if leftover_user:
+            user_old = _marker_user(marker, storage)
+            try:
+                gone = _ks_delete(user_old)
+            except KeystoreUnavailable:
+                gone = False
+            if not gone:
+                raise BridgeError(
+                    "an earlier --protect of this agent left a keystore entry that cannot be "
+                    "removed now: nothing was changed. Make the keystore available and retry")
+            _set_marker(agent_dir, label, keystore_user=None)
+            marker = _read_marker(agent_dir)
+        for path in _enc_paths(agent_dir):
+            _unlink_quiet(path)
+        _protect_unlink_temps(agent_dir)
+
+        source, secret, user = _protect_secret(storage)
+        original_marker = dict(marker) if marker else None
+        tmp_ed, tmp_pq = _protect_temp_paths(agent_dir)
+        final_ed, final_pq = _enc_paths(agent_dir)
+        moved = []
+        pointer = False
+        try:
+            if source == SOURCE_KEYSTORE:
+                _set_marker(agent_dir, label, keystore_user=user)  # pointer first
+                pointer = True
+                _ks_set(user, secret)
+                if not _same_secret(_ks_get(user), secret):
+                    raise KeystoreUnavailable("the keystore did not return the secret it was given")
+            e["save_encrypted_key"](bytearray(ed_clear), secret, tmp_ed)
+            e["save_encrypted_pq_key"](bytearray(pq_clear), secret, tmp_pq)
+            # The encrypted copies must give back exactly the keys that signed above.
+            if not (hmac.compare_digest(bytes(e["load_encrypted_key"](tmp_ed, secret)), ed_clear)
+                    and hmac.compare_digest(
+                        bytes(e["load_encrypted_pq_key"](tmp_pq, secret)), pq_clear)):
+                raise BridgeError("the encrypted copies do not match the keys: nothing was changed")
+            os.replace(str(tmp_ed), str(final_ed))
+            moved.append(final_ed)
+            os.replace(str(tmp_pq), str(final_pq))
+            moved.append(final_pq)
+            _set_marker(agent_dir, label, key_source=source)
+        except BaseException as exc:
+            _protect_unlink_temps(agent_dir)
+            for path in moved:
+                _unlink_quiet(path)
+            if pointer:
+                try:
+                    gone = _ks_delete(user)
+                except KeystoreUnavailable:
+                    gone = False
+                if gone:
+                    try:
+                        if original_marker is None:
+                            _unlink_quiet(agent_dir / MARKER_FILE)
+                        else:
+                            _engine()["statefile"].atomic_write_json(
+                                agent_dir / MARKER_FILE, original_marker, mode=0o600)
+                    except Exception:  # noqa: BLE001
+                        pass
+                else:
+                    _log("could not remove the keystore entry %s: the marker keeps it, and the "
+                         "next --protect removes it" % user)
+            if isinstance(exc, KeystoreUnavailable):
+                raise BridgeError(
+                    "the keystore could not be used (%s): the agent was not changed" % exc)
+            raise
+
+        # The agent is protected now; the clear file is the last thing to go.
+        removed = True
+        _unlink_quiet(clear_file)
+        if clear_file.exists():
+            removed = False
+            _log("WARNING: the encrypted keys are in place but the clear key file could not be "
+                 "deleted: %s" % clear_file)
+    _log("agent %s: keys encrypted, secret source %s" % (label, source))
+    return {"agent_id": label, "status": "protected", "key_source": source,
+            "clear_file_removed": removed}
+
+
+# ── backup and restore of the keystore secret (terminal commands only) ─────
+# Neither command is reachable from an MCP tool: the tool handlers in index.ts call only
+# stamp, verify, export and search. The terminal layer (src/secret.ts) refuses to run
+# without an interactive terminal; this module never writes a secret anywhere but the answer
+# of backup_secret and the keystore.
+
+def _secret_command_agent(label, storage, agent_dir):
+    """Common checks; returns (marker, source) of an existing agent."""
+    _check_marker(agent_dir, label)
+    if not _has_identity(agent_dir):
+        raise BridgeError("this agent does not exist here")
+    _check_identity_binding(_read_identity(agent_dir))
+    marker = _read_marker(agent_dir)
+    return marker, _resolve_source(agent_dir, marker)
+
+
+def _not_keystore_text(source):
+    if source == SOURCE_ENV:
+        return ("this agent's keys are encrypted with the secret in the environment variable %s: "
+                "there is no keystore secret" % PASSPHRASE_ENV)
+    return ("this agent's keys are not encrypted (or --protect did not finish), so there is "
+            "nothing to back up or restore: run --protect first")
+
+
+def cmd_backup_secret(params):
+    label = _validate_agent_id(params.get("agent_id"))
+    if params.get("confirm") != label:
+        raise BridgeError("the agent_id typed to confirm does not match: nothing was printed")
+    storage = _storage_name(label)
+    agent_dir = _agent_dir(storage)
+    with _lock(storage):
+        marker, source = _secret_command_agent(label, storage, agent_dir)
+        if source == SOURCE_ENV:
+            return {"agent_id": label, "status": "env"}
+        if source == SOURCE_NONE:
+            return {"agent_id": label, "status": "none"}
+        # The keys must open with the stored secret: a copy of a wrong secret is worthless.
+        _load_private_keys_ex(agent_dir, storage, marker)
+        try:
+            secret = _ks_get(_marker_user(marker, storage))
+        except KeystoreUnavailable as exc:
+            raise BridgeError("the keystore cannot be used (%s)" % exc)
+    return {"agent_id": label, "status": "ok", "secret": secret}
+
+
+def _opens_keys(agent_dir, storage, secret):
+    e = _engine()
+    try:
+        e["load_encrypted_key"](agent_dir / "private.key.enc", secret)
+        e["load_agent_pq_key"](storage, secret)
+    except Exception as exc:  # noqa: BLE001
+        if type(exc).__name__ in ("InvalidPassphraseError", "ValueError"):
+            return False
+        raise BridgeError("cannot read the encrypted keys (%s)" % type(exc).__name__)
+    return True
+
+
+def cmd_restore_secret(params):
+    label = _validate_agent_id(params.get("agent_id"))
+    secret = params.get("secret")
+    if not isinstance(secret, str) or not secret:
+        raise BridgeError("no secret was given")
+    storage = _storage_name(label)
+    agent_dir = _agent_dir(storage)
+    with _lock(storage):
+        marker, source = _secret_command_agent(label, storage, agent_dir)
+        if source != SOURCE_KEYSTORE:
+            raise BridgeError(_not_keystore_text(source))
+        # 1. The secret must open the keys before anything else happens.
+        if not _opens_keys(agent_dir, storage, secret):
+            raise BridgeError("this secret does not open the keys of this agent: nothing was changed")
+        # 2. The keystore must be usable; a secret that is already stored needs no work.
+        try:
+            _keystore_probe()
+            try:
+                old_user = _marker_user(marker, storage)
+            except BridgeError:
+                old_user = None
+            if old_user and _same_secret(_ks_get(old_user), secret):
+                return {"agent_id": label, "status": "already-restored", "key_source": source,
+                        "old_entry_removed": False}
+        except KeystoreUnavailable as exc:
+            raise BridgeError("the keystore cannot be used (%s): the agent was not changed" % exc)
+        # 3. Pointer first: a new unique entry name in the marker, then the secret, read back.
+        user = "%s:%s" % (storage, uuid.uuid4().hex)
+        original_marker = dict(marker)
+        pointer = False
+        try:
+            _set_marker(agent_dir, label, keystore_user=user)
+            pointer = True
+            _ks_set(user, secret)
+            if not _same_secret(_ks_get(user), secret):
+                raise KeystoreUnavailable("the keystore did not return the secret it was given")
+            _load_private_keys_ex(agent_dir, storage)  # the agent opens through the new entry
+        except BaseException as exc:
+            if pointer:
+                try:
+                    gone = _ks_delete(user)
+                except KeystoreUnavailable:
+                    gone = False
+                if gone:
+                    try:
+                        _engine()["statefile"].atomic_write_json(
+                            agent_dir / MARKER_FILE, original_marker, mode=0o600)
+                    except Exception:  # noqa: BLE001
+                        pass
+                else:
+                    _log("could not remove the keystore entry %s: the marker keeps it" % user)
+            if isinstance(exc, KeystoreUnavailable):
+                raise BridgeError(
+                    "the keystore could not be used (%s): the agent was not changed" % exc)
+            if isinstance(exc, BridgeError):
+                raise BridgeError("the restored secret did not open the agent: the agent was "
+                                  "not changed")
+            raise
+        # 4. The old, unreachable entry is replaced: removed when it is there to remove.
+        removed = False
+        if old_user and old_user != user:
+            try:
+                removed = _ks_delete(old_user)
+            except KeystoreUnavailable:
+                _log("the old keystore entry could not be removed; it is no longer used")
+    _log("agent %s: keystore secret restored" % label)
+    return {"agent_id": label, "status": "restored", "key_source": source,
+            "old_entry_removed": removed}
+
+
 COMMANDS = {
     "stamp": cmd_stamp,
+    "backup_secret": cmd_backup_secret,
+    "restore_secret": cmd_restore_secret,
+    "protect": cmd_protect,
     "verify": cmd_verify,
     "search": cmd_search,
     "export": cmd_export,

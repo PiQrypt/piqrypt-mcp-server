@@ -18,6 +18,8 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 
 export const ENGINE_SPEC = 'aiss-standard[post-quantum-native]>=2.1.0,<3';
+/** OS keystore access for the secret of a new agent's keys; installed into the dedicated venv only. */
+export const KEYRING_SPEC = 'keyring>=25,<26';
 export const BOOTSTRAP_TIMEOUT_MS = 5 * 60 * 1000;
 const PROBE_TIMEOUT_MS = 60 * 1000;
 const STALE_LOCK_MS = 10 * 60 * 1000;
@@ -25,7 +27,7 @@ const STALE_LOCK_MS = 10 * 60 * 1000;
 /** Constant program: it contains no tool argument. Prints one JSON line. */
 const PROBE_CODE = [
   'import json',
-  'out = {"version": None, "pq": False, "piqrypt": False, "backend": None, "error": None}',
+  'out = {"version": None, "pq": False, "piqrypt": False, "backend": None, "error": None, "keyring": None}',
   'try:',
   '    from importlib import metadata',
   '    out["version"] = metadata.version("aiss-standard")',
@@ -35,6 +37,11 @@ const PROBE_CODE = [
   '    from importlib import metadata as _m',
   '    _m.version("piqrypt")',
   '    out["piqrypt"] = True',
+  'except Exception:',
+  '    pass',
+  'try:',
+  '    from importlib import metadata as _k',
+  '    out["keyring"] = _k.version("keyring")',
   'except Exception:',
   '    pass',
   'if out["version"]:',
@@ -129,6 +136,8 @@ export interface EngineInfo {
   piqrypt: boolean;
   backend: string | null;
   error: string | null;
+  /** Version of the keyring package, or null when it is not installed. */
+  keyring?: string | null;
 }
 
 export async function probe(python: string, timeoutMs = PROBE_TIMEOUT_MS): Promise<EngineInfo | undefined> {
@@ -221,6 +230,21 @@ async function withBootstrapLock<T>(deadline: number, fn: () => Promise<T>): Pro
   }
 }
 
+/**
+ * Install the keyring package into the dedicated venv. Returns an error text, or undefined on
+ * success. Never called for an interpreter the user supplied (PIQRYPT_PYTHON), and never during
+ * a stamp: only by the first-run bootstrap and by --setup.
+ */
+export async function installKeyring(python: string, timeoutMs: number): Promise<string | undefined> {
+  const r = await runProcess(
+    python, ['-m', 'pip', 'install', '--disable-pip-version-check', KEYRING_SPEC],
+    { timeoutMs, forwardStderr: true });
+  if (r.spawnError || r.timedOut || r.code !== 0) {
+    return r.timedOut ? 'timeout' : (r.spawnError || 'exit ' + r.code);
+  }
+  return undefined;
+}
+
 /** Create the dedicated venv if needed and install the standard. Returns its Python. */
 export async function bootstrap(): Promise<string> {
   const deadline = Date.now() + BOOTSTRAP_TIMEOUT_MS;
@@ -269,6 +293,15 @@ export async function bootstrap(): Promise<string> {
       throw fail(`The engine is not usable (version ${info.version}, post-quantum ${info.pq ? 'ok' : 'unavailable'}${info.error ? ', ' + info.error : ''}).`);
     }
     process.stderr.write(`[piqrypt-mcp] engine ready (aiss-standard ${info.version}, backend ${info.backend})\n`);
+    if (!info.keyring) {
+      process.stderr.write(`[piqrypt-mcp] installing ${KEYRING_SPEC} (OS keystore access)\n`);
+      const failed = await installKeyring(vpy, remaining());
+      if (failed) {
+        process.stderr.write(
+          `[piqrypt-mcp] WARNING: keyring could not be installed (${failed}); the OS keystore is ` +
+          'unavailable until you run: piqrypt-mcp-server --setup\n');
+      }
+    }
     return vpy;
   });
 }

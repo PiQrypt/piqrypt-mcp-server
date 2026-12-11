@@ -12,10 +12,13 @@
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import {
+  copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync,
+} from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const SERVER = join(ROOT, 'dist', 'index.js');
@@ -52,13 +55,56 @@ function newHome() {
   return dir;
 }
 
+// ── OS keystore under test ─────────────────────────────────────────────────
+// The keyring package reads its backend from keyringrc.cfg (LOCALAPPDATA\Python Keyring on
+// Windows, XDG_CONFIG_HOME/python_keyring elsewhere). Every test home gets such a file, so the
+// real keystore of the machine is never reached: "none" = a backend that is unusable by design,
+// "fake" = a file-backed fake (test/fixtures/fake_keyring).
+const FIXTURES = join(ROOT, 'test', 'fixtures');
+const FAKE_KEYRING_DIR = join(FIXTURES, 'fake_keyring');
+const CRASH_RUN = join(FIXTURES, 'crash_run.py');
+const KEYSTORE_SERVICE = 'piqrypt-mcp-server';
+
+function keyringConfig(home, backend) {
+  const text = backend === 'fake'
+    ? `[backend]\ndefault-keyring=piqrypt_fake_keyring.FakeKeyring\nkeyring-path=${FAKE_KEYRING_DIR}\n`
+    : backend === 'missing'
+      ? '[backend]\ndefault-keyring=no_such_keystore_module.Keyring\n'
+      : '[backend]\ndefault-keyring=keyring.backends.null.Keyring\n';
+  for (const dir of ['Python Keyring', 'python_keyring']) {
+    mkdirSync(join(home, 'cfg', dir), { recursive: true });
+    writeFileSync(join(home, 'cfg', dir, 'keyringrc.cfg'), text, 'utf8');
+  }
+}
+
+/**
+ * Environment of a server run. By default new agents may be created with clear keys
+ * (PIQRYPT_UNSAFE_ALLOW_CLEAR_KEYS=1) and no keystore exists: this is the behaviour most
+ * tests need. Tests of the keystore use fakeEnv(). A value of undefined in `extra` removes
+ * the variable.
+ */
 function envFor(home, extra = {}) {
   const env = { ...process.env };
   for (const k of ['PIQRYPT_KEY_PASSPHRASE', 'PIQRYPT_PYTHON', 'PIQRYPT_MCP_HOME',
-    'PIP_FIND_LINKS', 'PIP_NO_INDEX', 'PIP_INDEX_URL']) delete env[k];
-  Object.assign(env, { HOME: home, USERPROFILE: home, PIQRYPT_MCP_HOME: join(home, 'mcp') });
+    'PIP_FIND_LINKS', 'PIP_NO_INDEX', 'PIP_INDEX_URL', 'PYTHON_KEYRING_BACKEND',
+    'FAKE_KEYSTORE_MODE', 'PIQRYPT_UNSAFE_ALLOW_CLEAR_KEYS']) delete env[k];
+  if (!existsSync(join(home, 'cfg'))) keyringConfig(home, 'none');
+  Object.assign(env, {
+    HOME: home, USERPROFILE: home, PIQRYPT_MCP_HOME: join(home, 'mcp'),
+    LOCALAPPDATA: join(home, 'cfg'), XDG_CONFIG_HOME: join(home, 'cfg'),
+    FAKE_KEYSTORE_FILE: join(home, 'fake-keystore.json'),
+    PIQRYPT_UNSAFE_ALLOW_CLEAR_KEYS: '1',
+  });
   if (PY) env.PIQRYPT_PYTHON = PY;
-  return Object.assign(env, extra);
+  Object.assign(env, extra);
+  for (const k of Object.keys(env)) if (env[k] === undefined) delete env[k];
+  return env;
+}
+
+/** Environment with the fake keystore selected and the clear-keys opt-out removed. */
+function fakeEnv(home, extra = {}) {
+  keyringConfig(home, 'fake');
+  return envFor(home, { PIQRYPT_UNSAFE_ALLOW_CLEAR_KEYS: undefined, ...extra });
 }
 
 // ── minimal MCP client (newline-delimited JSON-RPC) ────────────────────────
@@ -145,6 +191,66 @@ function storeEditor(home, agent) {
     remove(i) { const [k, j] = locate(i); data[k].splice(j, 1); save(k); },
   };
 }
+
+// ── keystore tests: helpers ─────────────────────────────────────────────────
+const NO_PASSPHRASE = "This agent's private keys are stored unencrypted. Run piqrypt-mcp-server --protect <agent_id> (or npx -y @piqrypt/mcp-server --protect <agent_id> if you start the server with npx) to encrypt them.";
+const CREATED_CLEAR = 'This agent was created with PIQRYPT_UNSAFE_ALLOW_CLEAR_KEYS set: its keys are stored unencrypted. Run piqrypt-mcp-server --protect <agent_id> (or npx -y @piqrypt/mcp-server --protect <agent_id> if you start the server with npx) to encrypt them.';
+
+function storageOf(agent) {
+  if (/^[A-Za-z0-9_-]{1,64}$/.test(agent)) return agent;
+  return 'x-' + createHash('sha256').update(agent, 'utf8').digest('hex').slice(0, 48);
+}
+const agentDirOf = (home, agent) => join(home, '.aiss', 'agents', storageOf(agent));
+const markerPath = (home, agent) => join(agentDirOf(home, agent), 'bridge_agent.json');
+const readMarker = (home, agent) => JSON.parse(readFileSync(markerPath(home, agent), 'utf8'));
+const writeMarker = (home, agent, obj) => writeFileSync(markerPath(home, agent), JSON.stringify(obj), 'utf8');
+
+function readStore(home) {
+  try { return JSON.parse(readFileSync(join(home, 'fake-keystore.json'), 'utf8')); } catch { return {}; }
+}
+const storeEntries = (home) => Object.entries(readStore(home)[KEYSTORE_SERVICE] ?? {});
+function setStoreEntry(home, user, secret) {
+  const data = readStore(home);
+  (data[KEYSTORE_SERVICE] ??= {})[user] = secret;
+  writeFileSync(join(home, 'fake-keystore.json'), JSON.stringify(data), 'utf8');
+}
+function removeStoreEntry(home, user) {
+  const data = readStore(home);
+  delete (data[KEYSTORE_SERVICE] ??= {})[user];
+  writeFileSync(join(home, 'fake-keystore.json'), JSON.stringify(data), 'utf8');
+}
+
+function walkFiles(dir) {
+  const out = [];
+  const walk = (d) => {
+    for (const e of readdirSync(d, { withFileTypes: true })) {
+      const p = join(d, e.name);
+      if (e.isDirectory()) walk(p); else out.push(p);
+    }
+  };
+  if (existsSync(dir)) walk(dir);
+  return out.sort();
+}
+/** Names, sizes and content digests of everything under a folder: equal snapshots = no change. */
+function snapshotDir(dir) {
+  return walkFiles(dir).map((p) =>
+    `${p.slice(dir.length)} ${statSync(p).size} ${createHash('sha256').update(readFileSync(p)).digest('hex')}`).join('\n');
+}
+const KEYFILES = ['private.key.enc', 'private_pq.key.enc', 'private_hybrid.key.json'];
+const keyFilesIn = (dir) => KEYFILES.filter((f) => existsSync(join(dir, f)));
+
+function lastJson(text) {
+  const lines = text.split(/\r?\n/).filter((l) => l.startsWith('{'));
+  return lines.length ? JSON.parse(lines[lines.length - 1]) : undefined;
+}
+/** One bridge command with a fault injected at a named point (test/fixtures/crash_run.py). */
+function runFault(env, points, command, params) {
+  const r = spawnSync(PY, ['-I', '-X', 'utf8', CRASH_RUN, join(ROOT, 'src', 'python', 'bridge.py'), points],
+    { input: JSON.stringify({ command, params }), env, encoding: 'utf8', timeout: 300000, windowsHide: true });
+  return { status: r.status, stdout: r.stdout, stderr: r.stderr, json: lastJson(r.stdout || '') };
+}
+const protectCli = (env, agent) =>
+  spawnSync(process.execPath, [SERVER, '--protect', agent], { env, encoding: 'utf8', timeout: 300000 });
 
 const NASTY = [
   { text: "it's a single quote" },
@@ -482,6 +588,8 @@ test('10. bootstrap creates the dedicated venv and the first stamp works',
     const setup = spawnSync(process.execPath, [SERVER, '--setup'], { env, encoding: 'utf8', timeout: 300000 });
     assert.equal(setup.status, 0, setup.stderr);
     assert.match(setup.stdout, /engine ready/);
+    // the first-run venv also holds the keyring package (OS keystore access)
+    assert.match(setup.stdout, /OS keystore support: keyring 25\./);
     // second run reuses the venv and the chain continues
     await withClient(env, async (c) => {
       const r = await stamp(c, 'boot', { hello: 'again' });
@@ -576,21 +684,23 @@ test('12. a search answer larger than 512 KiB is truncated', needsPython, LONG, 
 // ── C4: key protection is visible to the caller ─────────────────────────────
 test('13. key_warning texts and forwarded stderr', needsPython, LONG, async () => {
   const home = newHome();
-  const NO_PASSPHRASE = "This agent's private keys are stored unencrypted. Set PIQRYPT_KEY_PASSPHRASE before creating agents to encrypt them.";
-  const CREATED_CLEAR = 'This agent was created without a passphrase: its keys stay unencrypted and PIQRYPT_KEY_PASSPHRASE does not apply to it. Use a new agent_id to get encrypted keys.';
   const marker = 'PAYLOAD-MARKER-8f3a1c';
 
-  // no passphrase at all
+  // created with the explicit opt-out (the test environment sets it): its own warning text
   const first = new Client(envFor(home));
   try {
     await first.init();
     const r = await stamp(first, 'clear.agent', { secret_note: marker });
     assert.equal(r.json.key_protection, 'none');
-    assert.equal(r.json.key_warning, NO_PASSPHRASE);
+    assert.equal(r.json.key_source, 'none');
+    assert.equal(r.json.key_warning, CREATED_CLEAR);
     await new Promise((resolve) => setTimeout(resolve, 200));
     assert.ok(first.stderr.includes('WARNING'), 'the bridge warning reaches the server stderr');
     assert.ok(!first.stderr.includes(marker), 'a payload value was logged');
   } finally { await first.close(); }
+
+  // an agent of 1.7.0 (marker without key_source) gets the other text
+  writeMarker(home, 'clear.agent', { agent_id: 'clear.agent', format: 1 });
 
   // passphrase set later: the old agent keeps its clear keys and is told so
   const later = new Client(envFor(home, { PIQRYPT_KEY_PASSPHRASE: PASSPHRASE }));
@@ -598,10 +708,12 @@ test('13. key_warning texts and forwarded stderr', needsPython, LONG, async () =
     await later.init();
     const old = await stamp(later, 'clear.agent', { n: 2 });
     assert.equal(old.json.key_protection, 'none');
-    assert.equal(old.json.key_warning, CREATED_CLEAR);
+    assert.equal(old.json.key_source, 'none');
+    assert.equal(old.json.key_warning, NO_PASSPHRASE);
     // a new agent gets encrypted keys and no warning
     const fresh = await stamp(later, 'sealed', { n: 1 });
     assert.equal(fresh.json.key_protection, 'encrypted');
+    assert.equal(fresh.json.key_source, 'env');
     assert.equal(fresh.json.key_warning, undefined);
     assert.ok(!later.stderr.includes(PASSPHRASE), 'the passphrase was logged');
     assert.ok(!later.stderr.includes(marker));
@@ -894,7 +1006,7 @@ test('21. raw JSON-RPC 2024-11-05: initialize, tools/list, stamp, verify, search
     const st1 = body(s1);
     const st2 = body(s2);
     assert.deepEqual(keys(st1), ['agent_id', 'algorithm', 'cryptographic_agent_id', 'event', 'event_hash',
-      'key_protection', 'key_warning', 'position', 'previous_hash']);
+      'key_protection', 'key_source', 'key_warning', 'position', 'previous_hash']);
     assert.deepEqual(keys(st1.event), ['agent_id', 'nonce', 'payload', 'previous_hash', 'signatures', 'timestamp', 'version']);
     assert.equal(st1.position, 1);
     assert.equal(st2.position, 2);
@@ -944,6 +1056,1044 @@ test('22. the resolved zod version is 4.6.6 or newer', () => {
     `zod ${resolved} is below 4.6.6`);
   const declared = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8')).dependencies.zod;
   assert.equal(declared, '^4.6.6', 'package.json must declare zod ^4.6.6');
+});
+
+// ═══ 1.8.0 lot 1: key protection by default ═══════════════════════════════════
+// A fake keystore (test/fixtures/fake_keyring) stands for the OS keystore: the keyring package
+// is pointed at it by its own configuration file, so no test touches a real keystore. Faults
+// are injected by test/fixtures/crash_run.py, which patches the bridge from outside.
+
+// ── 23 ──────────────────────────────────────────────────────────────────────
+test('23. a new agent gets encrypted keys, their secret kept in the OS keystore; a new process reopens it',
+  needsPython, LONG, async () => {
+    const home = newHome();
+    const env = fakeEnv(home);
+    const agent = 'ks-agent';
+    let secret;
+    const first = new Client(env);
+    try {
+      await first.init();
+      const r = await stamp(first, agent, { n: 1 });
+      assert.equal(r.isError, false, r.text);
+      assert.equal(r.json.key_protection, 'encrypted');
+      assert.equal(r.json.key_source, 'os-keystore');
+      assert.equal(r.json.key_warning, undefined);
+      assert.equal(r.json.position, 1);
+      const entries = storeEntries(home);
+      assert.equal(entries.length, 1);
+      const marker = readMarker(home, agent);
+      assert.deepEqual(Object.keys(marker).sort(), ['agent_id', 'format', 'key_source', 'keystore_user']);
+      assert.equal(marker.agent_id, agent); // all that 1.7.0 reads from the marker
+      assert.equal(marker.format, 1);
+      assert.equal(marker.key_source, 'os-keystore');
+      assert.equal(entries[0][0], marker.keystore_user);
+      assert.match(marker.keystore_user, new RegExp(`^${agent}:[0-9a-f]{32}$`));
+      secret = entries[0][1];
+      assert.ok(secret.length >= 32);
+      const dir = agentDirOf(home, agent);
+      assert.deepEqual(keyFilesIn(dir), ['private.key.enc', 'private_pq.key.enc']);
+      assert.ok(!first.stderr.includes(secret), 'the secret was logged');
+    } finally { await first.close(); }
+
+    await withClient(env, async (c) => {
+      const r = await stamp(c, agent, { n: 2 });
+      assert.equal(r.isError, false, r.text);
+      assert.equal(r.json.position, 2);
+      assert.equal(r.json.key_source, 'os-keystore');
+      const v = await c.tool('piqrypt_verify_chain', { agent_id: agent });
+      assert.equal(v.json.valid, true);
+      assert.equal(v.json.events_checked, 2);
+      assert.ok(!c.stderr.includes(secret), 'the secret was logged');
+    });
+    for (const file of walkFiles(join(home, '.aiss'))) {
+      assert.ok(!readFileSync(file).includes(Buffer.from(secret)), `the secret is in ${file}`);
+    }
+
+    // the same agent name in a second data home of the same OS account: its own entry
+    const home2 = newHome();
+    const env2 = fakeEnv(home2, { FAKE_KEYSTORE_FILE: join(home, 'fake-keystore.json') });
+    await withClient(env2, async (c) => {
+      const r = await stamp(c, agent, { n: 1 });
+      assert.equal(r.isError, false, r.text);
+      assert.equal(r.json.key_source, 'os-keystore');
+    });
+    const both = storeEntries(home);
+    assert.equal(both.length, 2);
+    assert.equal(both.find(([user]) => user === readMarker(home, agent).keystore_user)[1], secret);
+    assert.notEqual(readMarker(home2, agent).keystore_user, readMarker(home, agent).keystore_user);
+  });
+
+// ── 24 ──────────────────────────────────────────────────────────────────────
+test('24. keystore-protected agent: missing secret, wrong secret, no fallback to the environment',
+  needsPython, LONG, async () => {
+    const home = newHome();
+    const env = fakeEnv(home);
+    const agent = 'ks-lost';
+    await withClient(env, async (c) => { assert.equal((await stamp(c, agent, { n: 1 })).isError, false); });
+    const [[user, secret]] = storeEntries(home);
+
+    removeStoreEntry(home, user);
+    for (const extra of [{}, { PIQRYPT_KEY_PASSPHRASE: 'an environment passphrase' }]) {
+      await withClient(fakeEnv(home, extra), async (c) => {
+        const r = await stamp(c, agent, { n: 2 });
+        assert.equal(r.isError, true);
+        assert.match(r.text, /protected by the keystore of the machine where they were created/);
+        assert.match(r.text, /its secret is not in the keystore/);
+        assert.match(r.text, /--restore-secret ks-lost/);
+        assert.match(r.text, /--backup-secret ks-lost/);
+        assert.ok(!r.text.includes(secret));
+      });
+    }
+
+    setStoreEntry(home, user, 'another secret that does not open the keys');
+    await withClient(env, async (c) => {
+      const r = await stamp(c, agent, { n: 2 });
+      assert.equal(r.isError, true);
+      assert.match(r.text, /the secret in the keystore does not open the keys/);
+      assert.match(r.text, /--restore-secret/);
+    });
+
+    // keystore unusable: unavailable, not a crash and not a hang
+    setStoreEntry(home, user, secret);
+    await withClient(fakeEnv(home, { FAKE_KEYSTORE_MODE: 'fail-get' }), async (c) => {
+      const r = await stamp(c, agent, { n: 2 });
+      assert.equal(r.isError, true);
+      assert.match(r.text, /the keystore cannot be used/);
+    });
+    keyringConfig(home, 'none');
+    await withClient(envFor(home), async (c) => {
+      const r = await stamp(c, agent, { n: 2 });
+      assert.equal(r.isError, true);
+      assert.match(r.text, /no usable keystore backend/);
+    });
+
+    // the secret back: everything works, and nothing was written meanwhile
+    await withClient(fakeEnv(home), async (c) => {
+      const r = await stamp(c, agent, { n: 2 });
+      assert.equal(r.isError, false, r.text);
+      assert.equal(r.json.position, 2);
+    });
+  });
+
+// ── 25 ──────────────────────────────────────────────────────────────────────
+test('25. order of the secret sources, refusal when none is available, explicit opt-out',
+  needsPython, LONG, async () => {
+    // a. the environment passphrase wins over an available keystore
+    const homeA = newHome();
+    await withClient(fakeEnv(homeA, { PIQRYPT_KEY_PASSPHRASE: PASSPHRASE }), async (c) => {
+      const r = await stamp(c, 'env-first', { n: 1 });
+      assert.equal(r.isError, false, r.text);
+      assert.equal(r.json.key_protection, 'encrypted');
+      assert.equal(r.json.key_source, 'env');
+      assert.equal(r.json.key_warning, undefined);
+    });
+    assert.equal(storeEntries(homeA).length, 0);
+    assert.equal(readMarker(homeA, 'env-first').key_source, 'env');
+
+    // c. nothing available: refused, naming the three ways out; nothing is created
+    for (const backend of ['none', 'missing']) {
+      const home = newHome();
+      keyringConfig(home, backend);
+      await withClient(envFor(home, { PIQRYPT_UNSAFE_ALLOW_CLEAR_KEYS: undefined }), async (c) => {
+        const r = await stamp(c, 'refused', { n: 1 });
+        assert.equal(r.isError, true);
+        assert.match(r.text, /PIQRYPT_KEY_PASSPHRASE/);
+        assert.match(r.text, /OS keystore/);
+        assert.match(r.text, /PIQRYPT_UNSAFE_ALLOW_CLEAR_KEYS=1/);
+      });
+      const dir = agentDirOf(home, 'refused');
+      assert.deepEqual(keyFilesIn(dir), []);
+      assert.equal(existsSync(join(dir, 'identity.json')), false);
+      assert.equal(existsSync(join(dir, 'bridge_agent.json')), false);
+    }
+
+    // the opt-out: keys in clear, with the warning of that case
+    const homeC = newHome();
+    keyringConfig(homeC, 'none');
+    await withClient(envFor(homeC), async (c) => {
+      const r = await stamp(c, 'opt-out', { n: 1 });
+      assert.equal(r.isError, false, r.text);
+      assert.equal(r.json.key_protection, 'none');
+      assert.equal(r.json.key_source, 'none');
+      assert.equal(r.json.key_warning, CREATED_CLEAR);
+      assert.equal(readMarker(homeC, 'opt-out').key_source, 'none');
+    });
+    assert.deepEqual(keyFilesIn(agentDirOf(homeC, 'opt-out')), ['private_hybrid.key.json']);
+
+    // an available keystore still comes before the opt-out
+    const homeD = newHome();
+    await withClient(fakeEnv(homeD, { PIQRYPT_UNSAFE_ALLOW_CLEAR_KEYS: '1' }), async (c) => {
+      const r = await stamp(c, 'both', { n: 1 });
+      assert.equal(r.json.key_source, 'os-keystore');
+    });
+  });
+
+// ── 26 ──────────────────────────────────────────────────────────────────────
+test('26. a keystore that fails while creating an agent leaves nothing behind',
+  needsPython, LONG, async () => {
+    for (const mode of ['drop-set', 'mismatch', 'fail-set', 'fail-get']) {
+      const home = newHome();
+      const agent = 'half-' + mode.replace('-', '');
+      await withClient(fakeEnv(home, { FAKE_KEYSTORE_MODE: mode }), async (c) => {
+        const r = await stamp(c, agent, { n: 1 });
+        assert.equal(r.isError, true, mode);
+        assert.match(r.text, /PIQRYPT_UNSAFE_ALLOW_CLEAR_KEYS=1/);
+      });
+      const dir = agentDirOf(home, agent);
+      assert.deepEqual(storeEntries(home), [], mode);
+      assert.deepEqual(keyFilesIn(dir), [], mode);
+      assert.equal(existsSync(join(dir, 'identity.json')), false, mode);
+      assert.equal(existsSync(join(dir, 'bridge_agent.json')), false, mode);
+      // the keystore works again: the same agent is created normally
+      await withClient(fakeEnv(home), async (c) => {
+        const r = await stamp(c, agent, { n: 1 });
+        assert.equal(r.isError, false, r.text);
+        assert.equal(r.json.key_source, 'os-keystore');
+      });
+      assert.equal(storeEntries(home).length, 1, mode);
+    }
+
+    // with the opt-out, a failing keystore gives clear keys (the user asked for it)
+    const homeU = newHome();
+    await withClient(fakeEnv(homeU, { FAKE_KEYSTORE_MODE: 'mismatch', PIQRYPT_UNSAFE_ALLOW_CLEAR_KEYS: '1' }), async (c) => {
+      const r = await stamp(c, 'fallback', { n: 1 });
+      assert.equal(r.isError, false, r.text);
+      assert.equal(r.json.key_source, 'none');
+    });
+    assert.deepEqual(storeEntries(homeU), []);
+
+    // a keystore that stores a wrong value and cannot delete: the marker keeps the pointer,
+    // and the next attempt removes the entry
+    const home = newHome();
+    await withClient(fakeEnv(home, { FAKE_KEYSTORE_MODE: 'mismatch-nodelete' }), async (c) => {
+      const r = await stamp(c, 'stuck', { n: 1 });
+      assert.equal(r.isError, true);
+    });
+    const stuck = storeEntries(home);
+    assert.equal(stuck.length, 1);
+    assert.equal(readMarker(home, 'stuck').keystore_user, stuck[0][0]);
+    await withClient(fakeEnv(home), async (c) => {
+      const r = await stamp(c, 'stuck', { n: 1 });
+      assert.equal(r.isError, false, r.text);
+      assert.equal(r.json.position, 1);
+    });
+    const after = storeEntries(home);
+    assert.equal(after.length, 1);
+    assert.notEqual(after[0][0], stuck[0][0], 'the orphan entry was not removed');
+  });
+
+// ── 27 ──────────────────────────────────────────────────────────────────────
+test('27. a keystore that never answers is bounded by a timeout, never a hang',
+  needsPython, LONG, async () => {
+    const home = newHome();
+    const hang = fakeEnv(home, { FAKE_KEYSTORE_MODE: 'hang' });
+    const t0 = Date.now();
+    const r = runFault(hang, 'timeout=1', 'stamp', { agent_id: 'slow', payload: { n: 1 } });
+    assert.equal(r.status, 0, r.stderr);
+    assert.match(r.json.error, /PIQRYPT_UNSAFE_ALLOW_CLEAR_KEYS=1/);
+    assert.match(r.json.error, /did not answer/);
+    assert.ok(Date.now() - t0 < 60000, 'the call took too long');
+    const dir = agentDirOf(home, 'slow');
+    assert.deepEqual(keyFilesIn(dir), []);
+    assert.equal(existsSync(join(dir, 'bridge_agent.json')), false);
+
+    // opening an agent whose keystore hangs: an error, and the agent folder is untouched
+    await withClient(fakeEnv(home), async (c) => { assert.equal((await stamp(c, 'slow', { n: 1 })).isError, false); });
+    const before = snapshotDir(agentDirOf(home, 'slow'));
+    const t1 = Date.now();
+    const o = runFault(hang, 'timeout=1', 'stamp', { agent_id: 'slow', payload: { n: 2 } });
+    assert.equal(o.status, 0, o.stderr);
+    assert.match(o.json.error, /protected by the keystore of the machine where they were created/);
+    assert.match(o.json.error, /did not answer/);
+    assert.ok(Date.now() - t1 < 60000);
+    assert.equal(snapshotDir(agentDirOf(home, 'slow')), before);
+  });
+
+// ── 28 ──────────────────────────────────────────────────────────────────────
+test('28. creation interrupted at every step: no secret lost, no secret orphaned, the next stamp recovers',
+  needsPython, LONG, async () => {
+    const cases = [
+      // point, expected exit status, state after the fault
+      ['ks_set_before', 137, { identity: false, entries: 0 }],
+      ['ks_set_after', 137, { identity: false, entries: 1 }],
+      ['engine_crash_between_keys', 137, { identity: false, entries: 1 }],
+      ['engine_crash_after', 137, { identity: true, entries: 1 }],
+      ['engine_before', 0, { identity: false, entries: 0, cleaned: true }],
+      ['engine_after', 0, { identity: true, entries: 1 }],
+    ];
+    for (const [point, status, state] of cases) {
+      const home = newHome();
+      const env = fakeEnv(home);
+      const agent = 'cut';
+      const r = runFault(env, point, 'stamp', { agent_id: agent, payload: { n: 1 } });
+      assert.equal(r.status, status, `${point}: ${r.stderr}`);
+      const dir = agentDirOf(home, agent);
+      assert.equal(existsSync(join(dir, 'identity.json')), state.identity, point);
+      assert.equal(storeEntries(home).length, state.entries, point);
+      if (state.cleaned) {
+        assert.equal(existsSync(join(dir, 'bridge_agent.json')), false, point);
+      } else {
+        const marker = readMarker(home, agent);
+        assert.equal(marker.key_source, 'os-keystore', point); // the pointer is there before the secret
+        if (state.entries) assert.equal(storeEntries(home)[0][0], marker.keystore_user, point);
+      }
+      if (point === 'engine_after') assert.match(r.json.error, /identity was written/);
+      const oldUser = state.entries ? storeEntries(home)[0][0] : undefined;
+
+      await withClient(env, async (c) => {
+        const s = await stamp(c, agent, { n: 2 });
+        assert.equal(s.isError, false, `${point}: ${s.text}`);
+        assert.equal(s.json.position, 1, point);
+        assert.equal(s.json.key_source, 'os-keystore', point);
+        const s2 = await stamp(c, agent, { n: 3 });
+        assert.equal(s2.json.position, 2, point);
+        const v = await c.tool('piqrypt_verify_chain', { agent_id: agent });
+        assert.equal(v.json.valid, true, point);
+      });
+      const entries = storeEntries(home);
+      assert.equal(entries.length, 1, `${point}: orphan or missing entry`);
+      assert.equal(entries[0][0], readMarker(home, agent).keystore_user, point);
+      if (state.identity) {
+        assert.equal(entries[0][0], oldUser, `${point}: a complete agent keeps its entry`);
+      } else if (oldUser) {
+        assert.notEqual(entries[0][0], oldUser, `${point}: the abandoned entry was not removed`);
+      }
+    }
+  });
+
+// ── 29 ──────────────────────────────────────────────────────────────────────
+test('29. cleanup never touches an agent that has signed, or one whose identity cannot be read',
+  needsPython, LONG, async () => {
+    // an interrupted creation, then events appear in the folder: nothing is removed
+    const home = newHome();
+    const env = fakeEnv(home);
+    const agent = 'guarded';
+    const cut = runFault(env, 'ks_set_after', 'stamp', { agent_id: agent, payload: { n: 1 } });
+    assert.equal(cut.status, 137);
+    const dir = agentDirOf(home, agent);
+    mkdirSync(join(dir, 'events', 'plain'), { recursive: true });
+    writeFileSync(join(dir, 'events', 'plain', '2026-01.json'), '[]', 'utf8');
+    const before = snapshotDir(dir);
+    const entriesBefore = JSON.stringify(storeEntries(home));
+    await withClient(env, async (c) => {
+      const r = await stamp(c, agent, { n: 2 });
+      assert.equal(r.isError, true);
+      assert.match(r.text, /interrupted/);
+      assert.match(r.text, /events are already stored/);
+      assert.match(r.text, /nothing was changed/);
+    });
+    assert.equal(snapshotDir(dir), before);
+    assert.equal(JSON.stringify(storeEntries(home)), entriesBefore);
+
+    // the same with the encrypted-events folder
+    rmSync(join(dir, 'events', 'plain', '2026-01.json'));
+    mkdirSync(join(dir, 'events', 'encrypted'), { recursive: true });
+    writeFileSync(join(dir, 'events', 'encrypted', 'x.enc'), 'x', 'utf8');
+    const before2 = snapshotDir(dir);
+    await withClient(env, async (c) => { assert.equal((await stamp(c, agent, { n: 3 })).isError, true); });
+    assert.equal(snapshotDir(dir), before2);
+
+    // identity.json present but not readable: an explicit error, nothing changed
+    const home2 = newHome();
+    const env2 = fakeEnv(home2);
+    const cut2 = runFault(env2, 'engine_crash_after', 'stamp', { agent_id: agent, payload: { n: 1 } });
+    assert.equal(cut2.status, 137);
+    const dir2 = agentDirOf(home2, agent);
+    writeFileSync(join(dir2, 'identity.json'), '{ not json', 'utf8');
+    const before3 = snapshotDir(dir2);
+    const entries3 = JSON.stringify(storeEntries(home2));
+    await withClient(env2, async (c) => {
+      const r = await stamp(c, agent, { n: 2 });
+      assert.equal(r.isError, true);
+      assert.match(r.text, /identity file of this agent is unreadable/);
+    });
+    assert.equal(snapshotDir(dir2), before3);
+    assert.equal(JSON.stringify(storeEntries(home2)), entries3);
+  });
+
+// ── 30 ──────────────────────────────────────────────────────────────────────
+test('30. --protect: encrypts a clear-key agent in place, idempotent, finishes a leftover',
+  needsPython, LONG, async () => {
+    const home = newHome();
+    const agent = 'to-protect';
+    await withClient(envFor(home), async (c) => {
+      for (let n = 1; n <= 2; n++) assert.equal((await stamp(c, agent, { n })).json.key_source, 'none');
+    });
+    const dir = agentDirOf(home, agent);
+    const clearCopy = join(home, 'clear-copy.json');
+    copyFileSync(join(dir, 'private_hybrid.key.json'), clearCopy);
+    const events = snapshotDir(join(dir, 'events'));
+
+    const env = fakeEnv(home);
+    const done = protectCli(env, agent);
+    assert.equal(done.status, 0, done.stderr);
+    assert.match(done.stdout, /the keys are now encrypted \(secret kept in the keystore of this machine\)/);
+    assert.match(done.stdout, /does not securely erase/);
+    assert.deepEqual(keyFilesIn(dir), ['private.key.enc', 'private_pq.key.enc']);
+    assert.deepEqual(readdirSync(dir).filter((f) => f.endsWith('.new') || f.endsWith('.tmp')), []);
+    const marker = readMarker(home, agent);
+    assert.equal(marker.key_source, 'os-keystore');
+    assert.equal(storeEntries(home).length, 1);
+    assert.equal(storeEntries(home)[0][0], marker.keystore_user);
+    assert.equal(snapshotDir(join(dir, 'events')), events, 'the chain was modified');
+    const secret = storeEntries(home)[0][1];
+    assert.ok(!done.stdout.includes(secret) && !done.stderr.includes(secret));
+
+    await withClient(env, async (c) => {
+      const r = await stamp(c, agent, { n: 3 });
+      assert.equal(r.isError, false, r.text);
+      assert.equal(r.json.key_protection, 'encrypted');
+      assert.equal(r.json.key_source, 'os-keystore');
+      assert.equal(r.json.key_warning, undefined);
+      assert.equal(r.json.position, 3);
+      const v = await c.tool('piqrypt_verify_chain', { agent_id: agent });
+      assert.equal(v.json.valid, true); // the same keys: one valid chain across the change
+      assert.equal(v.json.events_checked, 3);
+    });
+
+    // idempotent: nothing changes
+    const settled = snapshotDir(dir);
+    const again = protectCli(env, agent);
+    assert.equal(again.status, 0, again.stderr);
+    assert.match(again.stdout, /already encrypted/);
+    assert.equal(snapshotDir(dir), settled);
+    assert.equal(storeEntries(home).length, 1);
+
+    // a leftover clear file (a copy of the very keys) is removed after the encrypted ones are checked
+    copyFileSync(clearCopy, join(dir, 'private_hybrid.key.json'));
+    const cleaned = protectCli(env, agent);
+    assert.equal(cleaned.status, 0, cleaned.stderr);
+    assert.match(cleaned.stdout, /leftover clear key file was deleted/);
+    assert.deepEqual(keyFilesIn(dir), ['private.key.enc', 'private_pq.key.enc']);
+    // a clear file of other keys is never trusted: refused, and kept
+    writeFileSync(join(dir, 'private_hybrid.key.json'),
+      JSON.stringify({ format: 'piqrypt-mcp-clear-hybrid-1', ed25519: 'AAAA', ml_dsa_65: 'AAAA' }), 'utf8');
+    const mismatch = protectCli(env, agent);
+    assert.equal(mismatch.status, 1);
+    assert.match(mismatch.stderr, /do not match/);
+    assert.ok(existsSync(join(dir, 'private_hybrid.key.json')));
+
+    // not an MCP tool
+    await withClient(env, async (c) => {
+      const list = await c.request('tools/list');
+      assert.ok(!JSON.stringify(list.tools).toLowerCase().includes('protect'));
+    });
+  });
+
+// ── 31 ──────────────────────────────────────────────────────────────────────
+test('31. --protect refuses or fails cleanly: the clear file and the marker stay untouched',
+  needsPython, LONG, async () => {
+    const make = async (agent) => {
+      const home = newHome();
+      await withClient(envFor(home), async (c) => { assert.equal((await stamp(c, agent, { n: 1 })).isError, false); });
+      return home;
+    };
+    const untouched = (home, agent, snap) => {
+      const dir = agentDirOf(home, agent);
+      assert.equal(snapshotDir(dir), snap);
+      assert.deepEqual(keyFilesIn(dir), ['private_hybrid.key.json']);
+    };
+
+    // no secret available at all
+    let home = await make('cp1');
+    let snap = snapshotDir(agentDirOf(home, 'cp1'));
+    let r = protectCli(envFor(home), 'cp1');
+    assert.equal(r.status, 1);
+    assert.match(r.stderr, /no secret is available/);
+    assert.match(r.stderr, /PIQRYPT_KEY_PASSPHRASE/);
+    untouched(home, 'cp1', snap);
+
+    // an environment secret that is too short, or blank
+    for (const bad of ['short', '   ', '1234567']) {
+      r = protectCli(envFor(home, { PIQRYPT_KEY_PASSPHRASE: bad }), 'cp1');
+      assert.equal(r.status, 1, JSON.stringify(bad));
+      assert.match(r.stderr, /blank|at least 8 characters/);
+      untouched(home, 'cp1', snap);
+    }
+    // eight characters after normalisation are enough, and the environment source is used
+    r = protectCli(envFor(home, { PIQRYPT_KEY_PASSPHRASE: '12345678' }), 'cp1');
+    assert.equal(r.status, 0, r.stderr);
+    assert.match(r.stdout, /PIQRYPT_KEY_PASSPHRASE/);
+    assert.equal(readMarker(home, 'cp1').key_source, 'env');
+    assert.deepEqual(keyFilesIn(agentDirOf(home, 'cp1')), ['private.key.enc', 'private_pq.key.enc']);
+    await withClient(envFor(home, { PIQRYPT_KEY_PASSPHRASE: '12345678' }), async (c) => {
+      const s = await stamp(c, 'cp1', { n: 2 });
+      assert.equal(s.json.key_source, 'env');
+      assert.equal(s.json.position, 2);
+    });
+    await withClient(envFor(home), async (c) => {
+      const s = await stamp(c, 'cp1', { n: 3 });
+      assert.equal(s.isError, true);
+      assert.match(s.text, /PIQRYPT_KEY_PASSPHRASE/);
+    });
+
+    // a keystore that fails halfway: entry removed, marker restored, clear file untouched
+    for (const mode of ['mismatch', 'fail-set', 'drop-set']) {
+      home = await make('cp2');
+      snap = snapshotDir(agentDirOf(home, 'cp2'));
+      r = protectCli(fakeEnv(home, { FAKE_KEYSTORE_MODE: mode }), 'cp2');
+      assert.equal(r.status, 1, mode);
+      assert.match(r.stderr, /the agent was not changed/);
+      assert.deepEqual(storeEntries(home), [], mode);
+      untouched(home, 'cp2', snap);
+    }
+
+    // nothing to protect
+    home = newHome();
+    r = protectCli(fakeEnv(home), 'ghost');
+    assert.equal(r.status, 1);
+    assert.match(r.stderr, /does not exist/);
+    r = protectCli(fakeEnv(home), 'bad id!');
+    assert.equal(r.status, 1);
+    r = spawnSync(process.execPath, [SERVER, '--protect'], { env: fakeEnv(home), encoding: 'utf8' });
+    assert.equal(r.status, 1);
+    assert.match(r.stderr, /Usage/);
+  });
+
+// ── 32 ──────────────────────────────────────────────────────────────────────
+test('32. --protect interrupted at each step: the agent keeps working, a second run completes',
+  needsPython, LONG, async () => {
+    const points = [
+      // point, key_source seen by a stamp right after the interruption
+      ['ks_set_after', 'none'], // pointer written, secret stored, nothing encrypted yet
+      ['replace_1', 'none'], // encrypted files written under temporary names only
+      ['replace_2', 'none'], // one encrypted file in place
+      ['marker_key_source', 'none'], // both in place, marker not updated: they must be ignored
+      ['clear_unlink', 'os-keystore'], // marker updated, clear file not yet deleted
+    ];
+    for (const [point, expected] of points) {
+      const home = newHome();
+      const agent = 'cut-protect';
+      await withClient(envFor(home), async (c) => {
+        for (let n = 1; n <= 2; n++) assert.equal((await stamp(c, agent, { n })).isError, false);
+      });
+      const dir = agentDirOf(home, agent);
+      const clearText = readFileSync(join(dir, 'private_hybrid.key.json'), 'utf8');
+
+      const env = fakeEnv(home);
+      const cut = runFault(env, point, 'protect', { agent_id: agent });
+      assert.equal(cut.status, 137, `${point}: ${cut.stderr}`);
+      assert.ok(existsSync(join(dir, 'private_hybrid.key.json')), `${point}: the clear file must still be there`);
+
+      // the agent is usable right away, with the keys it had (the clear ones until the marker says otherwise)
+      await withClient(env, async (c) => {
+        const r = await stamp(c, agent, { n: 3 });
+        assert.equal(r.isError, false, `${point}: ${r.text}`);
+        assert.equal(r.json.key_source, expected, point);
+        assert.equal(r.json.position, 3, point);
+      });
+      if (expected === 'none') assert.equal(readFileSync(join(dir, 'private_hybrid.key.json'), 'utf8'), clearText, point);
+
+      // a second --protect finishes the job and leaves exactly one entry
+      const done = protectCli(env, agent);
+      assert.equal(done.status, 0, `${point}: ${done.stderr}`);
+      assert.deepEqual(keyFilesIn(dir), ['private.key.enc', 'private_pq.key.enc'], point);
+      assert.deepEqual(readdirSync(dir).filter((f) => f.endsWith('.new') || f.endsWith('.tmp')), [], point);
+      assert.equal(readMarker(home, agent).key_source, 'os-keystore', point);
+      const entries = storeEntries(home);
+      assert.equal(entries.length, 1, `${point}: orphan entry`);
+      assert.equal(entries[0][0], readMarker(home, agent).keystore_user, point);
+      await withClient(env, async (c) => {
+        const r = await stamp(c, agent, { n: 4 });
+        assert.equal(r.json.key_protection, 'encrypted', point);
+        assert.equal(r.json.position, 4, point);
+        const v = await c.tool('piqrypt_verify_chain', { agent_id: agent });
+        assert.equal(v.json.valid, true, point);
+        assert.equal(v.json.events_checked, 4, point);
+      });
+    }
+  });
+
+// ── 33 ──────────────────────────────────────────────────────────────────────
+test('33. agents of 1.7.0 are never changed implicitly',
+  needsPython, LONG, async () => {
+    const home = newHome();
+    // a clear-key agent of 1.7.0: marker without key_source
+    await withClient(envFor(home), async (c) => { await stamp(c, 'old-clear', { n: 1 }); });
+    writeMarker(home, 'old-clear', { agent_id: 'old-clear', format: 1 });
+    // an agent of 1.7.0 encrypted with the environment passphrase
+    await withClient(envFor(home, { PIQRYPT_KEY_PASSPHRASE: PASSPHRASE }), async (c) => { await stamp(c, 'old-env', { n: 1 }); });
+    writeMarker(home, 'old-env', { agent_id: 'old-env', format: 1 });
+    const clearBefore = readFileSync(join(agentDirOf(home, 'old-clear'), 'private_hybrid.key.json'), 'utf8');
+
+    // with a keystore available and an environment passphrase set, neither agent is changed
+    const env = fakeEnv(home, { PIQRYPT_KEY_PASSPHRASE: PASSPHRASE });
+    await withClient(env, async (c) => {
+      const clear = await stamp(c, 'old-clear', { n: 2 });
+      assert.equal(clear.isError, false, clear.text);
+      assert.equal(clear.json.key_protection, 'none');
+      assert.equal(clear.json.key_source, 'none');
+      assert.equal(clear.json.key_warning, NO_PASSPHRASE);
+      assert.equal(clear.json.position, 2);
+      const sealed = await stamp(c, 'old-env', { n: 2 });
+      assert.equal(sealed.isError, false, sealed.text);
+      assert.equal(sealed.json.key_protection, 'encrypted');
+      assert.equal(sealed.json.key_source, 'env');
+      assert.equal(sealed.json.key_warning, undefined);
+      assert.equal(sealed.json.position, 2);
+      for (const a of ['old-clear', 'old-env']) {
+        const v = await c.tool('piqrypt_verify_chain', { agent_id: a });
+        assert.equal(v.json.valid, true);
+        assert.equal(v.json.events_checked, 2);
+      }
+    });
+    assert.equal(storeEntries(home).length, 0);
+    assert.equal(readFileSync(join(agentDirOf(home, 'old-clear'), 'private_hybrid.key.json'), 'utf8'), clearBefore);
+    assert.deepEqual(readMarker(home, 'old-clear'), { agent_id: 'old-clear', format: 1 });
+    assert.deepEqual(readMarker(home, 'old-env'), { agent_id: 'old-env', format: 1 });
+
+    // the environment-encrypted agent still needs its passphrase, keystore or not
+    await withClient(fakeEnv(home), async (c) => {
+      const r = await stamp(c, 'old-env', { n: 3 });
+      assert.equal(r.isError, true);
+      assert.match(r.text, /PIQRYPT_KEY_PASSPHRASE/);
+    });
+
+    // --protect of an agent of 1.7.0 with a keystore works
+    const done = protectCli(fakeEnv(home), 'old-clear');
+    assert.equal(done.status, 0, done.stderr);
+    await withClient(fakeEnv(home), async (c) => {
+      const r = await stamp(c, 'old-clear', { n: 3 });
+      assert.equal(r.json.key_source, 'os-keystore');
+      assert.equal(r.json.position, 3);
+    });
+    // and an agent that already has encrypted keys is reported, not modified
+    const settled = snapshotDir(agentDirOf(home, 'old-env'));
+    const same = protectCli(envFor(home, { PIQRYPT_KEY_PASSPHRASE: PASSPHRASE }), 'old-env');
+    assert.equal(same.status, 0, same.stderr);
+    assert.match(same.stdout, /already encrypted/);
+    assert.equal(snapshotDir(agentDirOf(home, 'old-env')), settled);
+  });
+
+// ═══ 1.8.0 lot 1, stop 2: --backup-secret and --restore-secret ═════════════════
+// The terminal layer (src/secret.ts) is thin and needs a real terminal, which a test cannot
+// give on Windows without a native pseudo-terminal module: it is checked by hand (see the
+// report). What is tested here is the refusal without a terminal, the absence of any MCP
+// route, and the whole logic through the bridge commands backup_secret and restore_secret.
+
+async function makeKsAgent(home, agent) {
+  await withClient(fakeEnv(home), async (c) => {
+    const r = await stamp(c, agent, { n: 1 });
+    assert.equal(r.isError, false, r.text);
+  });
+  const [[user, secret]] = storeEntries(home);
+  return { user, secret };
+}
+const bridgeRun = (env, command, params, points = '') => runFault(env, points, command, params);
+const noSecretIn = (secret, ...texts) => {
+  for (const t of texts) assert.ok(!String(t ?? '').includes(secret), 'the secret appeared in an output');
+};
+function noSecretOnDisk(home, secret) {
+  for (const file of walkFiles(join(home, '.aiss'))) {
+    assert.ok(!readFileSync(file).includes(Buffer.from(secret)), `the secret is in ${file}`);
+  }
+}
+
+// ── 34 ──────────────────────────────────────────────────────────────────────
+test('34. the secret commands are not reachable from any MCP tool',
+  needsPython, LONG, async () => {
+    const home = newHome();
+    const env = fakeEnv(home);
+    const { user, secret } = await makeKsAgent(home, 'mcp-guard');
+    await withClient(env, async (c) => {
+      const list = await c.request('tools/list');
+      assert.deepEqual(list.tools.map((t) => t.name).sort(),
+        ['piqrypt_export_audit', 'piqrypt_search_events', 'piqrypt_stamp_event', 'piqrypt_verify_chain']);
+      const text = JSON.stringify(list.tools).toLowerCase();
+      for (const word of ['secret', 'backup', 'restore', 'protect', 'keystore']) {
+        assert.ok(!text.includes(word) || word === 'keystore', `a tool mentions "${word}"`);
+      }
+      // arguments that look like commands are not commands
+      const sneaky = await c.tool('piqrypt_stamp_event', {
+        agent_id: 'mcp-guard', payload: { n: 2 }, command: 'backup_secret', confirm: 'mcp-guard',
+        secret: 'another secret value', action: 'restore_secret',
+      });
+      noSecretIn(secret, sneaky.text, c.stderr);
+      assert.ok(!('secret' in (sneaky.json ?? {})));
+      for (const tool of ['piqrypt_verify_chain', 'piqrypt_export_audit', 'piqrypt_search_events']) {
+        const r = await c.tool(tool, { agent_id: 'mcp-guard', command: 'backup_secret', secret: 'x', confirm: 'mcp-guard' });
+        noSecretIn(secret, r.text);
+      }
+    });
+    assert.deepEqual(storeEntries(home), [[user, secret]], 'the keystore was changed through a tool');
+    // the only callers of the bridge in the tool handlers are the four fixed commands
+    const source = readFileSync(join(ROOT, 'src', 'index.ts'), 'utf8');
+    const called = [...source.matchAll(/callBridge\(PYTHON_BRIDGE, '([a-z_]+)'/g)].map((m) => m[1]).sort();
+    assert.deepEqual(called, ['export', 'search', 'stamp', 'verify']);
+  });
+
+// ── 35 ──────────────────────────────────────────────────────────────────────
+test('35. both commands refuse without an interactive terminal, before reading or printing anything',
+  needsPython, LONG, async () => {
+    const home = newHome();
+    const env = fakeEnv(home);
+    const { user, secret } = await makeKsAgent(home, 'no-tty');
+    const before = snapshotDir(agentDirOf(home, 'no-tty'));
+    for (const flag of ['--backup-secret', '--restore-secret']) {
+      // the answer is on the standard input, as a script or a pipe would give it
+      const r = spawnSync(process.execPath, [SERVER, flag, 'no-tty'],
+        { env, input: `no-tty\n${secret}\n`, encoding: 'utf8', timeout: 120000 });
+      assert.equal(r.status, 1, flag);
+      assert.equal(r.stdout, '', `${flag} printed something`);
+      assert.match(r.stderr, /needs an interactive terminal/);
+      noSecretIn(secret, r.stdout, r.stderr);
+    }
+    // usage errors
+    for (const flag of ['--backup-secret', '--restore-secret']) {
+      assert.equal(spawnSync(process.execPath, [SERVER, flag], { env, encoding: 'utf8' }).status, 1);
+      const bad = spawnSync(process.execPath, [SERVER, flag, 'bad id!'], { env, encoding: 'utf8' });
+      assert.equal(bad.status, 1);
+      assert.match(bad.stderr, /Invalid agent_id/);
+    }
+    assert.equal(snapshotDir(agentDirOf(home, 'no-tty')), before);
+    assert.deepEqual(storeEntries(home), [[user, secret]]);
+  });
+
+// ── 36 ──────────────────────────────────────────────────────────────────────
+test('36. backup_secret: only for keystore agents, only after the typed agent_id',
+  needsPython, LONG, async () => {
+    const home = newHome();
+    const env = fakeEnv(home);
+    const { user, secret } = await makeKsAgent(home, 'bk');
+
+    let r = bridgeRun(env, 'backup_secret', { agent_id: 'bk' });
+    assert.match(r.json.error, /does not match: nothing was printed/);
+    noSecretIn(secret, r.stdout, r.stderr);
+    r = bridgeRun(env, 'backup_secret', { agent_id: 'bk', confirm: 'other' });
+    assert.match(r.json.error, /does not match/);
+    noSecretIn(secret, r.stdout, r.stderr);
+
+    r = bridgeRun(env, 'backup_secret', { agent_id: 'bk', confirm: 'bk' });
+    assert.equal(r.json.status, 'ok');
+    assert.equal(r.json.secret, secret);
+    assert.equal(r.stderr.includes(secret), false, 'the secret reached stderr');
+    noSecretOnDisk(home, secret);
+
+    // the secret that is stored must open the keys: a wrong one is not offered
+    setStoreEntry(home, user, 'a stored value that is not the secret');
+    r = bridgeRun(env, 'backup_secret', { agent_id: 'bk', confirm: 'bk' });
+    assert.ok(r.json.error);
+    assert.equal(r.json.secret, undefined);
+    assert.ok(!r.stdout.includes('a stored value'));
+    removeStoreEntry(home, user);
+    r = bridgeRun(env, 'backup_secret', { agent_id: 'bk', confirm: 'bk' });
+    assert.match(r.json.error, /not in the keystore/);
+
+    // an unusable keystore
+    setStoreEntry(home, user, secret);
+    r = bridgeRun(fakeEnv(home, { FAKE_KEYSTORE_MODE: 'fail-get' }), 'backup_secret', { agent_id: 'bk', confirm: 'bk' });
+    assert.ok(r.json.error);
+    noSecretIn(secret, r.stdout, r.stderr);
+
+    // an agent whose secret is the environment variable, and one with clear keys
+    const homeE = newHome();
+    await withClient(fakeEnv(homeE, { PIQRYPT_KEY_PASSPHRASE: PASSPHRASE }), async (c) => { await stamp(c, 'ev', { n: 1 }); });
+    r = bridgeRun(fakeEnv(homeE), 'backup_secret', { agent_id: 'ev', confirm: 'ev' });
+    assert.equal(r.json.status, 'env');
+    assert.equal(r.json.secret, undefined);
+    noSecretIn(PASSPHRASE, r.stdout, r.stderr);
+    const homeC = newHome();
+    await withClient(envFor(homeC), async (c) => { await stamp(c, 'cl', { n: 1 }); });
+    r = bridgeRun(envFor(homeC), 'backup_secret', { agent_id: 'cl', confirm: 'cl' });
+    assert.equal(r.json.status, 'none');
+    assert.equal(r.json.secret, undefined);
+    r = bridgeRun(envFor(homeC), 'backup_secret', { agent_id: 'ghost', confirm: 'ghost' });
+    assert.match(r.json.error, /does not exist/);
+  });
+
+// ── 37 ──────────────────────────────────────────────────────────────────────
+test('37. restore_secret: right secret, wrong secret, lost entry, copied folder, nothing leaked',
+  needsPython, LONG, async () => {
+    const home = newHome();
+    const env = fakeEnv(home);
+    const { user: oldUser, secret } = await makeKsAgent(home, 'rs');
+    const dir = agentDirOf(home, 'rs');
+    const outputs = [];
+    const run = (e, params) => { const r = bridgeRun(e, 'restore_secret', { agent_id: 'rs', ...params }); outputs.push(r.stdout, r.stderr); return r; };
+
+    // a secret already in place: nothing to do, nothing changed
+    let before = snapshotDir(dir);
+    let r = run(env, { secret });
+    assert.equal(r.json.status, 'already-restored');
+    assert.equal(snapshotDir(dir), before);
+    assert.deepEqual(storeEntries(home), [[oldUser, secret]]);
+
+    // the entry is gone: a wrong secret is refused and nothing changes at all
+    removeStoreEntry(home, oldUser);
+    before = snapshotDir(dir);
+    r = run(env, { secret: 'a wrong secret that is long enough' });
+    assert.match(r.json.error, /does not open the keys of this agent: nothing was changed/);
+    assert.equal(snapshotDir(dir), before);
+    assert.deepEqual(storeEntries(home), []);
+    r = run(env, { secret: '' });
+    assert.match(r.json.error, /no secret was given/);
+    r = run(env, {});
+    assert.match(r.json.error, /no secret was given/);
+
+    // the right secret: new entry name, marker updated, agent works in a new process
+    r = run(env, { secret });
+    assert.equal(r.json.status, 'restored');
+    assert.equal(r.json.key_source, 'os-keystore');
+    const marker = readMarker(home, 'rs');
+    assert.equal(marker.key_source, 'os-keystore');
+    assert.notEqual(marker.keystore_user, oldUser);
+    assert.match(marker.keystore_user, /^rs:[0-9a-f]{32}$/);
+    assert.deepEqual(storeEntries(home), [[marker.keystore_user, secret]]);
+    assert.deepEqual(Object.keys(marker).sort(), ['agent_id', 'format', 'key_source', 'keystore_user']);
+    await withClient(env, async (c) => {
+      const s = await stamp(c, 'rs', { n: 2 });
+      assert.equal(s.isError, false, s.text);
+      assert.equal(s.json.position, 2);
+      assert.equal((await c.tool('piqrypt_verify_chain', { agent_id: 'rs' })).json.valid, true);
+    });
+
+    // an old entry holding another value is replaced, and removed
+    const second = readMarker(home, 'rs').keystore_user;
+    setStoreEntry(home, second, 'someone else wrote this value here');
+    r = run(env, { secret });
+    assert.equal(r.json.status, 'restored');
+    assert.equal(r.json.old_entry_removed, true);
+    assert.equal(storeEntries(home).length, 1);
+    assert.notEqual(storeEntries(home)[0][0], second);
+
+    // an agent folder copied from another machine: no entry, no marker pointer that exists here
+    const home2 = newHome();
+    const env2 = fakeEnv(home2);
+    mkdirSync(join(home2, '.aiss', 'agents'), { recursive: true });
+    cpSync(dir, agentDirOf(home2, 'rs'), { recursive: true });
+    await withClient(env2, async (c) => {
+      const s = await stamp(c, 'rs', { n: 3 });
+      assert.equal(s.isError, true);
+      assert.match(s.text, /--restore-secret rs/);
+    });
+    r = bridgeRun(env2, 'restore_secret', { agent_id: 'rs', secret });
+    outputs.push(r.stdout, r.stderr);
+    assert.equal(r.json.status, 'restored');
+    await withClient(env2, async (c) => {
+      const s = await stamp(c, 'rs', { n: 3 });
+      assert.equal(s.isError, false, s.text);
+      assert.equal(s.json.position, 3);
+      assert.equal((await c.tool('piqrypt_verify_chain', { agent_id: 'rs' })).json.valid, true);
+    });
+    assert.equal(storeEntries(home2).length, 1);
+
+    // not applicable: environment agent, clear agent, missing agent
+    const homeE = newHome();
+    await withClient(fakeEnv(homeE, { PIQRYPT_KEY_PASSPHRASE: PASSPHRASE }), async (c) => { await stamp(c, 'ev', { n: 1 }); });
+    r = bridgeRun(fakeEnv(homeE), 'restore_secret', { agent_id: 'ev', secret: PASSPHRASE });
+    assert.match(r.json.error, /PIQRYPT_KEY_PASSPHRASE/);
+    assert.deepEqual(storeEntries(homeE), []);
+    const homeC = newHome();
+    await withClient(envFor(homeC), async (c) => { await stamp(c, 'cl', { n: 1 }); });
+    r = bridgeRun(fakeEnv(homeC), 'restore_secret', { agent_id: 'cl', secret: 'a secret that is long enough' });
+    assert.match(r.json.error, /not encrypted/);
+    r = bridgeRun(fakeEnv(homeC), 'restore_secret', { agent_id: 'ghost', secret: 'a secret that is long enough' });
+    assert.match(r.json.error, /does not exist/);
+
+    for (const text of outputs) noSecretIn(secret, text);
+    noSecretOnDisk(home, secret);
+    noSecretOnDisk(home2, secret);
+  });
+
+// ── 38 ──────────────────────────────────────────────────────────────────────
+test('38. restore_secret: a failing keystore leaves the agent exactly as it was',
+  needsPython, LONG, async () => {
+    for (const mode of ['fail-set', 'drop-set', 'mismatch', 'fail-get', 'hang']) {
+      const home = newHome();
+      const { user, secret } = await makeKsAgent(home, 'rf');
+      removeStoreEntry(home, user);
+      const dir = agentDirOf(home, 'rf');
+      const before = snapshotDir(dir);
+      const r = runFault(fakeEnv(home, { FAKE_KEYSTORE_MODE: mode }), 'timeout=1', 'restore_secret',
+        { agent_id: 'rf', secret });
+      assert.ok(r.json.error, mode);
+      assert.match(r.json.error, /the agent was not changed|keystore/, mode);
+      noSecretIn(secret, r.stdout, r.stderr);
+      assert.equal(snapshotDir(dir), before, `${mode}: the agent folder changed`);
+      assert.deepEqual(storeEntries(home), [], `${mode}: an entry was left`);
+    }
+    // no keystore at all
+    const home = newHome();
+    const { user, secret } = await makeKsAgent(home, 'rf');
+    removeStoreEntry(home, user);
+    keyringConfig(home, 'none');
+    const before = snapshotDir(agentDirOf(home, 'rf'));
+    const r = bridgeRun(envFor(home, { PIQRYPT_UNSAFE_ALLOW_CLEAR_KEYS: undefined }), 'restore_secret', { agent_id: 'rf', secret });
+    assert.match(r.json.error, /keystore cannot be used/);
+    assert.equal(snapshotDir(agentDirOf(home, 'rf')), before);
+  });
+
+// ── 39 ──────────────────────────────────────────────────────────────────────
+test('39. restore_secret interrupted at each step: no secret lost, a second run completes',
+  needsPython, LONG, async () => {
+    const cases = [
+      // point, exit status, does the agent open right after, entries left in the keystore
+      ['ks_set_before', 137, false, 0],
+      ['ks_set_after', 137, true, 1],
+      ['ks_set_raise_after', 0, false, 0],
+      ['ks_delete_before', 137, true, 2],
+      ['ks_delete_after', 137, true, 1],
+    ];
+    for (const [point, status, opens, entries] of cases) {
+      const home = newHome();
+      const env = fakeEnv(home);
+      const { user, secret } = await makeKsAgent(home, 'ri');
+      // the old entry holds a value that does not open the keys
+      setStoreEntry(home, user, 'a stale value that does not open the keys');
+      const dir = agentDirOf(home, 'ri');
+      const before = snapshotDir(dir);
+      const r = runFault(env, point, 'restore_secret', { agent_id: 'ri', secret });
+      assert.equal(r.status, status, `${point}: ${r.stderr}`);
+      noSecretIn(secret, r.stdout, r.stderr);
+      assert.equal(storeEntries(home).length, entries, `${point}: keystore entries`);
+      if (point === 'ks_set_raise_after') {
+        assert.equal(snapshotDir(dir), before, 'a failure must leave the agent as it was');
+      } else if (point === 'ks_set_before') {
+        assert.notEqual(readMarker(home, 'ri').keystore_user, user, 'the pointer is written first');
+      }
+      await withClient(env, async (c) => {
+        const s = await stamp(c, 'ri', { n: 2 });
+        assert.equal(s.isError, !opens, `${point}: ${s.text}`);
+      });
+      // a second restore completes the job whatever the state
+      const again = bridgeRun(env, 'restore_secret', { agent_id: 'ri', secret });
+      assert.ok(['restored', 'already-restored'].includes(again.json.status), `${point}: ${again.stdout}`);
+      await withClient(env, async (c) => {
+        const s = await stamp(c, 'ri', { n: 3 });
+        assert.equal(s.isError, false, `${point}: ${s.text}`);
+        assert.equal((await c.tool('piqrypt_verify_chain', { agent_id: 'ri' })).json.valid, true);
+      });
+      const marker = readMarker(home, 'ri');
+      const present = storeEntries(home).find(([name]) => name === marker.keystore_user);
+      assert.ok(present && present[1] === secret, `${point}: the marker points at a working entry`);
+      noSecretOnDisk(home, secret);
+    }
+  });
+
+
+// ── 40-42: the terminal layer with stub streams (no terminal, no Python needed) ─────────
+import { EventEmitter } from 'node:events';
+import { PassThrough } from 'node:stream';
+
+const loadSecretModule = () => import(pathToFileURL(join(ROOT, 'dist', 'secret.js')).href);
+
+function stubTerminal() {
+  const input = new EventEmitter();
+  input.rawCalls = [];
+  input.setRawMode = (on) => { input.rawCalls.push(on); };
+  input.resume = () => {};
+  input.pause = () => {};
+  input.isTTY = true;
+  const output = { text: '', isTTY: true, write(s) { this.text += s; return true; } };
+  return { input, output };
+}
+
+test('40. askLine answers with the typed line, and with "" when the input closes unanswered', async () => {
+  const { askLine } = await loadSecretModule();
+  const sink = new PassThrough();
+  const fed = new PassThrough();
+  const pending = askLine('Q: ', fed, sink);
+  fed.write('abc\n');
+  assert.equal(await pending, 'abc');
+
+  const closed = new PassThrough();
+  const none = askLine('Q: ', closed, new PassThrough());
+  closed.end();
+  assert.equal(await none, '');
+
+  // a line arriving in several chunks, and surrounding spaces are kept for the caller to trim
+  const chunks = new PassThrough();
+  const split = askLine('Q: ', chunks, new PassThrough());
+  chunks.write('ab');
+  chunks.write('c \n');
+  assert.equal(await split, 'abc ');
+});
+
+test('41. askHidden never echoes, handles backspace and multi-byte text, and always restores raw mode', async () => {
+  const { askHidden } = await loadSecretModule();
+  const run = async (feed) => {
+    const { input, output } = stubTerminal();
+    const pending = askHidden('Secret: ', input, output);
+    assert.deepEqual(input.rawCalls, [true]);
+    feed(input);
+    const result = await pending;
+    assert.deepEqual(input.rawCalls, [true, false], 'raw mode must be switched off');
+    assert.equal(input.listenerCount('data'), 0, 'the data listener must be removed');
+    assert.equal(output.text, 'Secret: \n', 'typed characters reached the output');
+    return result;
+  };
+  assert.equal(await run((i) => i.emit('data', Buffer.from('s3cret-value\r'))), 's3cret-value');
+  assert.equal(await run((i) => i.emit('data', Buffer.from('abd\u007fc\n'))), 'abc');
+  assert.equal(await run((i) => { i.emit('data', Buffer.from('ab')); i.emit('data', Buffer.from('c\r')); }), 'abc');
+  assert.equal(await run((i) => i.emit('data', Buffer.from('\u007f\u007fx\r'))), 'x'); // backspace on empty
+  assert.equal(await run((i) => i.emit('data', Buffer.from('ab\u0003'))), undefined); // Ctrl-C
+  assert.equal(await run((i) => i.emit('data', Buffer.from('ab\u0004'))), undefined); // Ctrl-D
+  // multi-byte characters, also split across two chunks
+  const euro = Buffer.from('a\u20acb\ud83d\ude00', 'utf8');
+  assert.equal(await run((i) => i.emit('data', Buffer.concat([euro, Buffer.from('\r')]))), 'a\u20acb\ud83d\ude00');
+  assert.equal(await run((i) => {
+    const bytes = Buffer.concat([Buffer.from('a'), Buffer.from('\u20ac'), Buffer.from('\r')]);
+    i.emit('data', bytes.subarray(0, 2));
+    i.emit('data', bytes.subarray(2));
+  }), 'a\u20ac');
+  assert.equal(await run((i) => i.emit('data', Buffer.from('a\u20ac\u007f\r'))), 'a'); // one backspace, one character
+});
+
+test('42. runBackupSecret prints the secret exactly once, and nothing for a wrong id or no terminal', async () => {
+  const { runBackupSecret, runRestoreSecret } = await loadSecretModule();
+  const SECRET = 'fake-secret-value-for-the-test-0123456789ab';
+  const make = (typed, answer, tty = true) => {
+    const input = new PassThrough();
+    input.isTTY = tty;
+    input.setRawMode = () => {};
+    const output = new PassThrough();
+    output.isTTY = tty;
+    let text = '';
+    output.on('data', (d) => { text += d; });
+    const calls = [];
+    const bridgeCall = async (_bridge, command, params) => { calls.push({ command, params }); return answer; };
+    const done = runBackupSecret(['agent.one'], { bridge: 'unused', io: { input, output, bridgeCall } });
+    setImmediate(() => input.write(typed + '\n'));
+    return { done, calls, text: () => text };
+  };
+  const count = (s) => s.split(SECRET).length - 1;
+
+  const right = make('agent.one', { status: 'ok', secret: SECRET });
+  assert.equal(await right.done, 0);
+  assert.equal(count(right.text()), 1, 'the secret must be printed exactly once');
+  assert.deepEqual(right.calls, [{ command: 'backup_secret', params: { agent_id: 'agent.one', confirm: 'agent.one' } }]);
+
+  const wrong = make('agent.two', { status: 'ok', secret: SECRET });
+  assert.equal(await wrong.done, 1);
+  assert.equal(count(wrong.text()), 0);
+  assert.deepEqual(wrong.calls, [], 'the engine must not be called for a wrong id');
+
+  const empty = make('', { status: 'ok', secret: SECRET });
+  assert.equal(await empty.done, 1);
+  assert.equal(count(empty.text()), 0);
+
+  const env = make('agent.one', { status: 'env' });
+  assert.equal(await env.done, 0);
+  assert.equal(count(env.text()), 0);
+
+  // not a terminal: refused before anything is read, printed or sent
+  const piped = make('agent.one', { status: 'ok', secret: SECRET }, false);
+  assert.equal(await piped.done, 1);
+  assert.equal(piped.text(), '');
+  assert.deepEqual(piped.calls, []);
+
+  // restore: the secret goes to the engine only, never to the output
+  const { input, output } = stubTerminal();
+  const calls = [];
+  const done = runRestoreSecret(['agent.one'], {
+    bridge: 'unused',
+    io: { input, output, bridgeCall: async (_b, command, params) => { calls.push({ command, params }); return { status: 'restored' }; } },
+  });
+  input.emit('data', Buffer.from(SECRET + '\r'));
+  assert.equal(await done, 0);
+  assert.equal(count(output.text), 0, 'the restored secret was echoed');
+  assert.deepEqual(calls, [{ command: 'restore_secret', params: { agent_id: 'agent.one', secret: SECRET } }]);
+  assert.deepEqual(input.rawCalls, [true, false]);
 });
 
 // ── real home untouched ─────────────────────────────────────────────────────

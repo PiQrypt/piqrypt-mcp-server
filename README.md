@@ -163,12 +163,65 @@ auditor or a court is for them to decide.
 Keys and events live under `~/.aiss/agents/<agent>/` (for an `agent_id` that contains a dot, the
 folder name is `x-` followed by a hash).
 
-**By default the private keys are stored unencrypted**, with owner-only permissions where the
-platform supports them. Anyone who can read that folder can sign as that agent. Every stamp
-answer says `"key_protection": "none"` and carries a `key_warning`.
+**A new agent gets encrypted keys.** The keys are encrypted at rest with scrypt and AES-256-GCM.
+The secret that opens them comes, in this order, from:
 
-To encrypt keys at rest (scrypt, AES-256-GCM), set `PIQRYPT_KEY_PASSPHRASE` (8 characters or
-more) **before the agent is created**, in the `env` block of the client configuration:
+1. `PIQRYPT_KEY_PASSPHRASE`, if it is set (8 characters or more). This is the weakest choice: the
+   secret is written in your client configuration.
+2. The keystore of this machine (Windows Credential Manager, macOS Keychain, or the Secret Service
+   on Linux), through the Python package `keyring`, which the server installs in its dedicated
+   environment. The server generates a random secret and keeps it there; you never see it.
+3. Neither: the agent is **not created** and the tool returns an error naming the ways out. Set
+   `PIQRYPT_KEY_PASSPHRASE`, make a keystore available, or set
+   `PIQRYPT_UNSAFE_ALLOW_CLEAR_KEYS=1` to accept unencrypted keys. That last option is unsafe:
+   anyone who can read the key folder can sign as the agent.
+
+This protects the key files against a stolen disk, a leaked backup or a copied folder. It does not
+protect against another program running under the same operating-system account, which can ask the
+keystore for the secret as the server does. The design is aligned with common key-management
+practice; no conformity with any standard or certification is claimed.
+
+After upgrading from 1.7.0, run `piqrypt-mcp-server --setup` once (or `npx -y @piqrypt/mcp-server --setup`)
+so that `keyring` is installed in the dedicated environment; until then, a new agent is refused
+unless `PIQRYPT_KEY_PASSPHRASE` is set. At release time the keystore access was tested on Windows
+only; macOS and Linux rely on the `keyring` package and were not tested.
+
+Every stamp answer says `"key_protection"` (`encrypted` or `none`) and `"key_source"` (`env`,
+`os-keystore` or `none`), and carries a `key_warning` when the keys are unencrypted.
+
+**Agents that already exist are never changed implicitly.** An agent created by an earlier version
+with unencrypted keys keeps working and keeps its warning. To encrypt it, run once:
+
+```
+piqrypt-mcp-server --protect <agent_id>
+```
+
+(or `npx -y @piqrypt/mcp-server --protect <agent_id>` if you start the server with npx). The
+command encrypts the keys in place, checks that they open, then deletes the unencrypted file. The
+events and the chain are not touched. If it is interrupted, run it again. It cannot securely erase
+the old file: on an SSD or a journaled filesystem copies of it may remain on the disk, so for
+high-stakes use create a new `agent_id` instead. With `PIQRYPT_KEY_PASSPHRASE` set, the command uses
+it (8 characters or more); otherwise it uses the keystore.
+
+**The keys of a keystore-protected agent are tied to this machine's keystore.** Copying the folder
+elsewhere does not copy the secret. Version 1.7.0 and earlier cannot open such an agent, unless
+`PIQRYPT_KEY_PASSPHRASE` is set to the stored secret. If you go back to an earlier version, that is
+the way back, and `--backup-secret` (below) prints that secret.
+
+Two commands, **for a terminal only** (they are not MCP tools, and they refuse to run unless
+standard input and output are both interactive terminals), deal with that secret:
+
+- `piqrypt-mcp-server --backup-secret <agent_id>` (or the `npx -y @piqrypt/mcp-server` form), on
+  the machine that holds the keystore entry. You type the `agent_id` to confirm, and the secret is
+  printed once. Store it in a password manager: anyone who has it and a copy of the agent folder can
+  sign as the agent. It is never written to a file or a log.
+- `piqrypt-mcp-server --restore-secret <agent_id>`, on a machine where the agent folder was copied
+  (or after the keystore entry was lost). The secret is typed at a hidden prompt, never taken from
+  the command line or the environment. The command first checks that it opens the agent's keys, and
+  only then stores it in this machine's keystore. If anything fails, the agent is left as it was.
+
+To use the environment secret instead of the keystore, set `PIQRYPT_KEY_PASSPHRASE` **before the
+agent is created**, in the `env` block of the client configuration:
 
 ```json
 {
@@ -182,9 +235,9 @@ more) **before the agent is created**, in the `env` block of the client configur
 }
 ```
 
-It protects against someone copying the key folder. It does not protect against someone who can
-read your client configuration, where the passphrase is written. The passphrase does not apply to
-an agent created without one: use a new `agent_id`. It is read from the environment only, never
+It does not protect against someone who can read your client configuration, where the passphrase
+is written. The passphrase does not apply to an agent created with another source: use
+`--protect` or a new `agent_id`. It is read from the environment only, never
 from tool arguments. (The full PiQrypt command line uses a different variable,
 `PIQRYPT_PASSPHRASE`; the two are not interchangeable.)
 
@@ -206,8 +259,9 @@ from tool arguments. (The full PiQrypt command line uses a different variable,
   refused. Leave it out and the server chains for you.
 
 Returns `agent_id`, `event_hash`, `previous_hash`, `position` (1 for the first event),
-`algorithm` (`AISS-2.1 Ed25519 + ML-DSA-65`), `key_protection` (`none` or `encrypted`), a
-`key_warning` text whenever `key_protection` is `none`, and the signed `event`. Stamping is
+`algorithm` (`AISS-2.1 Ed25519 + ML-DSA-65`), `key_protection` (`none` or `encrypted`),
+`key_source` (`env`, `os-keystore` or `none`), a `key_warning` text whenever `key_protection` is
+`none`, and the signed `event`. Stamping is
 serialized by a cross-process lock, so several clients can write to the same agent safely.
 
 ### `piqrypt_verify_chain`
@@ -253,7 +307,8 @@ The answer is capped at 512 KiB: results beyond it are left out and `truncated` 
 
 | Variable | Purpose |
 |----------|---------|
-| `PIQRYPT_KEY_PASSPHRASE` | Encrypts new agent keys on disk (see above). Read from the environment only. |
+| `PIQRYPT_KEY_PASSPHRASE` | Secret that encrypts new agent keys on disk, taking precedence over the keystore (see above). Read from the environment only. |
+| `PIQRYPT_UNSAFE_ALLOW_CLEAR_KEYS` | Set to `1` to let a new agent be created with **unencrypted** keys when neither the passphrase nor a keystore is available. Unsafe; ignored when either is available. |
 | `PIQRYPT_PYTHON` | Python interpreter to use. Used only if it already has `aiss-standard` 2.1.0 or later with a working post-quantum backend; otherwise the dedicated environment is used. |
 | `PIQRYPT_MCP_HOME` | Folder of the dedicated Python environment. Default: `~/.piqrypt-mcp` (the environment is `venv` inside it). |
 
@@ -293,6 +348,11 @@ Vigil and TrustGate products for supervising fleets of agents. Those belong to t
 - **No Python found:** install Python 3.9 or later, or set `PIQRYPT_PYTHON`.
 - **"wrong passphrase" or "keys are encrypted":** the agent was created with
   `PIQRYPT_KEY_PASSPHRASE`; give the same value.
+- **"no usable keystore" when creating an agent:** no OS keystore is reachable (typical on a
+  headless Linux server or in a container). Set `PIQRYPT_KEY_PASSPHRASE`, install and unlock a
+  Secret Service provider, or, knowing the risk, set `PIQRYPT_UNSAFE_ALLOW_CLEAR_KEYS=1`.
+- **"protected by the keystore of the machine where they were created":** the secret is not in
+  this machine's keystore (another machine, another account, or the entry was deleted).
 
 ## License
 

@@ -19,7 +19,8 @@ Requires Node.js 18+ and Python 3.9+. The first call prepares a private Python e
 View a log as a page:
   npx -y @piqrypt/mcp-server@latest --report <agent_id>
 
-Keys are stored under ~/.aiss; set PIQRYPT_KEY_PASSPHRASE before creating an agent to encrypt them.
+Keys are stored under ~/.aiss, encrypted; the secret is kept in the OS keystore or in PIQRYPT_KEY_PASSPHRASE.
+Encrypt the keys of an older agent with: npx -y @piqrypt/mcp-server --protect <agent_id>
 A valid chain shows that no event was changed, inserted or removed from the middle. It does not
 prove the time (machine clock), who holds the keys, or that the latest events are all present.
 
