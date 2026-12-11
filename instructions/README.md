@@ -41,6 +41,9 @@ and your assistant starts keeping a verifiable logbook.
   A log that is silently skipped is worse than none.
 - **Several sessions or clients on one agent:** leave `previous_hash` out. The server chains for
   you, and refuses a value that is no longer the tip of the chain.
+- **Ask for a compact answer:** pass `compact` true when signing. The answer then leaves out the
+  signed event (about 5 KB); the event is still stored and can be found again with
+  `piqrypt_search_events`.
 - **Never invent a hash.** A language model cannot compute one reliably. Hash a file only with a
   tool that really computes it; otherwise store names and descriptions.
 - **Answer from the log, not from memory.** "What did you do?" means search, then verify.

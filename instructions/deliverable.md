@@ -16,7 +16,7 @@ PARAMETERS (edit these)
 - NEVER_STORE: client confidential content, personal data, secrets, full documents
 
 RULES
-1. At each milestone, call `piqrypt_stamp_event` with `agent_id` = AGENT_ID (leave `previous_hash` out: several sessions may write to this agent, and the server chains for you) and a payload like:
+1. At each milestone, call `piqrypt_stamp_event` with `agent_id` = AGENT_ID (leave `previous_hash` out: several sessions may write to this agent, and the server chains for you; pass `compact` true, so that the answer leaves out the 5 KB signed event, which stays retrievable with `piqrypt_search_events`) and a payload like:
    `{"event_type":"milestone","step":"<which milestone>","summary":"<what was done, in one or two sentences>","inputs":["<document names, versions, dates received>"],"outputs":["<file names, versions>"],"assistance":"<what the AI did and what a person checked>"}`.
 2. Refer to documents by name, version and date. Do not copy their content into a payload. Do not compute or invent hashes yourself: if you have a tool that can hash a file, hash the final deliverable and store the hex under `"sha256"`; otherwise store its name, size and version.
 3. Proceed only if the call returned an `event_hash`. If signing failed, say so and let the user decide.

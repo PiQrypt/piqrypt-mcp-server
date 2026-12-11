@@ -262,6 +262,10 @@ from tool arguments. (The full PiQrypt command line uses a different variable,
 - `previous_hash` (string, optional): must equal the current chain tip, otherwise the call is
   refused. Leave it out and the server chains for you. When several sessions or clients may write
   to the same agent, always leave it out: a value read earlier can be stale by the time it is used.
+- `compact` (boolean, default false): only `true` switches it on. The answer is then the same
+  without the `event` key (the signed event, about 5 KB); the event is still signed, verified and
+  stored exactly as before. `agent_id`, `position`, `event_hash` and `previous_hash` are enough to
+  chain and to find the event again with `piqrypt_search_events`.
 
 **The reserved key `_mcp`.** The server adds one key, `_mcp`, to the payload of every new event,
 before signing: `{"client": {"name": ..., "version": ...}, "session_id": "<prefix>:<id>"}`. The client
@@ -317,12 +321,40 @@ PiQrypt edition.
 - `agent_id`, `event_type` (payload field `event_type` or `type`), `from_timestamp`,
   `to_timestamp` (Unix seconds), `contains` (text in the payload), `limit` (default 100,
   at most 1000). Without `agent_id`, every agent created by this server is searched.
+- `session` (string): only events whose `_mcp.session_id` equals this value, exactly, as stored
+  (for example `env:my-session-1`, not the raw value that was set).
+- `client` (string): only events whose `_mcp.client.name` equals this value, exactly, as stored
+  (the cleaned name, not the `default-<slug>` agent label).
+- `offset` (integer >= 0, default 0): matching events to skip, after the newest-first sort and
+  before `limit`.
 - `full` (boolean, default false): results are compact (`position`, `timestamp`, `event_type`,
   `event_hash`, `payload`, no signatures); `full: true` adds the complete signed event of each
   result (about 5 KB each).
 
+The filters combine with AND. An empty string or `null` for `session` or `client` means "not
+given"; any other value that is not a string is an error, as is an `offset` that is not an
+integer >= 0 (`10.0` is accepted). Events recorded before the `_mcp` key existed never match
+`session` or `client`. The `session` and `client` values are self-declared by the client process:
+signed, not authenticated.
+
 The answer is capped at 512 KiB: results beyond it are left out and `truncated` is `true`
-(`total_matches` still counts every match).
+(`total_matches` still counts every match, after all filters and before `offset` and `limit`).
+
+#### Paging
+
+The answer carries `offset` (the value used) and `next_offset`: the offset of the first event not
+returned, or `null` when nothing more matches. It counts the events actually returned, so when the
+512 KiB cap cuts a page short, `next_offset` still points at the first event left out. To read
+everything, call again with `offset` set to the previous `next_offset` until it is `null`.
+
+If a single result alone is larger than the cap (possible with `full: true`), it is left out of
+that page, the answer says so in a `note` (naming its `agent_id` and `position`), `truncated` is
+`true`, and `next_offset` moves past it; retry that event without `full`.
+
+Each call is computed from the stored chains at that moment, so events stamped between two calls
+shift the later pages by that many positions. To page a stable view, set `to_timestamp` on the first call (for example to the current time, in
+Unix seconds) and pass the same value on every following call; an event stamped in that same
+second can still shift a later page by one.
 
 ## Environment variables
 

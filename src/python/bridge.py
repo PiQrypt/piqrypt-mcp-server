@@ -879,6 +879,7 @@ def cmd_stamp(params):
         e["store_event"](event, agent_name=storage)
         position = len(chain) + 1
 
+    compact = params.get("compact") is True
     result = {
         "agent_id": label,
         "cryptographic_agent_id": crypto_id,
@@ -895,7 +896,8 @@ def cmd_stamp(params):
         warning = KEY_WARNING_CREATED_CLEAR if created_clear else KEY_WARNING_NO_PASSPHRASE
         result["key_warning"] = warning
         _log("WARNING: %s" % warning)
-    result["event"] = event
+    if not compact:
+        result["event"] = event
     return result
 
 
@@ -955,7 +957,55 @@ def _event_type(event):
     return None
 
 
+def _mcp_of(event):
+    """The _mcp dict of a stored event, or None. Stored chains may hold events written by other
+    tools: every level may be absent or of another type, and nothing here raises."""
+    payload = event.get("payload") if isinstance(event, dict) else None
+    mcp = payload.get("_mcp") if isinstance(payload, dict) else None
+    return mcp if isinstance(mcp, dict) else None
+
+
+def _event_session(event):
+    mcp = _mcp_of(event)
+    value = mcp.get("session_id") if mcp is not None else None
+    return value if isinstance(value, str) else None
+
+
+def _event_client(event):
+    mcp = _mcp_of(event)
+    client = mcp.get("client") if mcp is not None else None
+    name = client.get("name") if isinstance(client, dict) else None
+    return name if isinstance(name, str) else None
+
+
+def _text_filter(params, key):
+    """A string filter: None or "" means "not given"; anything else that is not text is an error
+    (ignoring it would silently return unfiltered results)."""
+    value = params.get(key)
+    if value is None or value == "":
+        return None
+    if not isinstance(value, str):
+        raise BridgeError("%s must be a string" % key)
+    return value
+
+
+def _offset_param(params):
+    value = params.get("offset")
+    if value is None:
+        return 0
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise BridgeError("offset must be an integer >= 0")
+    if isinstance(value, float) and not value.is_integer():
+        raise BridgeError("offset must be an integer >= 0")
+    if value < 0:
+        raise BridgeError("offset must be an integer >= 0")
+    return int(value)
+
+
 def cmd_search(params):
+    session = _text_filter(params, "session")
+    client = _text_filter(params, "client")
+    offset = _offset_param(params)
     label = params.get("agent_id")
     targets = []
     if label is not None:
@@ -992,18 +1042,27 @@ def cmd_search(params):
                 continue
             if event_type and _event_type(event) != event_type:
                 continue
+            if session is not None and _event_session(event) != session:
+                continue
+            if client is not None and _event_client(event) != client:
+                continue
             if needle is not None:
                 text = json.dumps(event.get("payload"), ensure_ascii=False).lower()
                 if needle not in text:
                     continue
             matches.append((ts, position, name, event))
+    # Newest first. Two events can share a timestamp, and events of two agents can share both
+    # timestamp and position: the sort is stable and the agents come in a fixed order
+    # (_managed_agents sorts by folder name), so the order is total and the same on every call,
+    # which is what makes paging exact.
     matches.sort(key=lambda m: (m[0], m[1]), reverse=True)
 
     full = params.get("full") is True
     results = []
     used = 0
     truncated = False
-    for ts, position, name, event in matches[:limit]:
+    note = None
+    for ts, position, name, event in matches[offset:offset + limit]:
         item = {
             "agent_id": name,
             "position": position,
@@ -1017,17 +1076,37 @@ def cmd_search(params):
         size = len(json.dumps(item, ensure_ascii=True)) + 2
         if used + size > MAX_SEARCH_BYTES:
             truncated = True
+            if not results:
+                # One result alone is larger than the answer limit. It is left out, said so, and
+                # the next page starts after it: paging never loops and never skips silently.
+                if full:
+                    note = (
+                        "one result was larger than the answer limit and is not in this answer "
+                        "(agent_id %s, position %d): retry without full to read it"
+                        % (name, position))
+                else:
+                    note = (
+                        "one result was larger than the answer limit even without full and is "
+                        "not in this answer (agent_id %s, position %d): read it with "
+                        "piqrypt_export_audit" % (name, position))
             break
         used += size
         results.append(item)
-    return {
+    consumed = len(results) + (1 if note else 0)
+    next_offset = offset + consumed
+    answer = {
         "events": results,
         "count": len(results),
         "total_matches": len(matches),
         "truncated": truncated,
         "full": full,
         "order": "newest first",
+        "offset": offset,
+        "next_offset": next_offset if next_offset < len(matches) else None,
     }
+    if note:
+        answer["note"] = note
+    return answer
 
 
 def _write_export_file(storage, archive):

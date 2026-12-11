@@ -56,7 +56,7 @@ const PACKAGE_VERSION: string = JSON.parse(
 const tools: Tool[] = [
   {
     name: 'piqrypt_stamp_event',
-    description: 'Record an agent decision as a signed, hash-chained event. Each event is signed with hybrid Ed25519 + ML-DSA-65 (a FIPS 204 algorithm) and linked to the previous event of the same agent_id; the first event of an agent starts its chain. Keys are generated and kept locally, encrypted at rest: the secret that opens them is kept in this machine\'s OS keystore, or comes from PIQRYPT_KEY_PASSPHRASE when it is set. A new agent is refused when neither is available, unless PIQRYPT_UNSAFE_ALLOW_CLEAR_KEYS=1 stores its keys unencrypted. Returns the event hash, its position in the chain, whether the keys are encrypted at rest (key_protection) and where their secret is kept (key_source: os-keystore, env or none); when the keys are not encrypted, the answer carries a key_warning. Omit agent_id unless the user names an agent. Every event carries a reserved _mcp key added by the server (client name and version as the client declared them, and a session id): signed, but not authenticated. The recorded time is this machine\'s clock; the free edition has no third-party timestamp.',
+    description: 'Record an agent decision as a signed, hash-chained event. Each event is signed with hybrid Ed25519 + ML-DSA-65 (a FIPS 204 algorithm) and linked to the previous event of the same agent_id; the first event of an agent starts its chain. Keys are generated and kept locally, encrypted at rest: the secret that opens them is kept in this machine\'s OS keystore, or comes from PIQRYPT_KEY_PASSPHRASE when it is set. A new agent is refused when neither is available, unless PIQRYPT_UNSAFE_ALLOW_CLEAR_KEYS=1 stores its keys unencrypted. Returns the event hash, its position in the chain, whether the keys are encrypted at rest (key_protection) and where their secret is kept (key_source: os-keystore, env or none); when the keys are not encrypted, the answer carries a key_warning. Pass compact true for a short answer. Omit agent_id unless the user names an agent. Every event carries a reserved _mcp key added by the server (client name and version as the client declared them, and a session id): signed, but not authenticated. The recorded time is this machine\'s clock; the free edition has no third-party timestamp.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -71,6 +71,11 @@ const tools: Tool[] = [
         previous_hash: {
           type: 'string',
           description: 'Optional hash of the previous event. Must equal the current chain tip, otherwise the call is refused.',
+        },
+        compact: {
+          type: 'boolean',
+          description: 'Set true to leave the signed event (about 5 KB) out of the answer. The event is still signed, verified and stored; agent_id, position, event_hash and previous_hash are enough to chain and to find it again with piqrypt_search_events.',
+          default: false,
         },
       },
       required: ['payload'],
@@ -122,7 +127,7 @@ const tools: Tool[] = [
   },
   {
     name: 'piqrypt_search_events',
-    description: 'Search stored events, newest first. Filter by agent_id, event type (payload field event_type or type), time range, or text contained in the payload. Results are compact (position, timestamp, event_type, event_hash, payload); set full to also get the signed events. The answer is capped at 512 KiB and sets truncated when results were left out.',
+    description: 'Search stored events, newest first. Filter by agent_id, event type (payload field event_type or type), time range, or text contained in the payload. Results are compact (position, timestamp, event_type, event_hash, payload); set full to also get the signed events. Filter by session or client with the values stored in the _mcp key. Page with offset and the next_offset of the previous answer. The answer is capped at 512 KiB and sets truncated when results were left out; next_offset then still points at the first event not returned.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -146,10 +151,24 @@ const tools: Tool[] = [
           type: 'string',
           description: 'Case-insensitive text that must appear in the payload',
         },
+        session: {
+          type: 'string',
+          description: 'Only events recorded in this session: exact, case-sensitive match against the session_id stored in the event\'s _mcp key (for example "env:my-session-1"). Events recorded before the _mcp key existed never match. Self-declared by the client process: signed, not authenticated.',
+        },
+        client: {
+          type: 'string',
+          description: 'Only events recorded by this client name: exact, case-sensitive match against the name stored in the event\'s _mcp key (not the default-<slug> agent label). Events recorded before the _mcp key existed never match. Self-declared by the client process: signed, not authenticated.',
+        },
         limit: {
           type: 'number',
           description: 'Maximum number of results (up to 1000)',
           default: 100,
+        },
+        offset: {
+          type: 'integer',
+          minimum: 0,
+          description: 'Number of matching events to skip, after the newest-first sort and before limit (default 0). The answer gives next_offset, the offset of the first event not returned, or null when nothing more matches.',
+          default: 0,
         },
         full: {
           type: 'boolean',
@@ -204,6 +223,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
           agent_id: args.agent_id,
           payload: args.payload,
           previous_hash: args.previous_hash,
+          compact: args.compact === true,
           client_name: client?.name,
           client_version: client?.version,
           session_id: sessionId(),
@@ -232,6 +252,9 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
           from_timestamp: args.from_timestamp,
           to_timestamp: args.to_timestamp,
           contains: args.contains,
+          session: args.session,
+          client: args.client,
+          offset: args.offset,
           limit: args.limit || 100,
           full: args.full === true,
         });

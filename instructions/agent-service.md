@@ -20,7 +20,7 @@ PARAMETERS (filled by the deployment, not by the end user)
 - NEVER_STORE: customer personal data beyond an identifier, secrets, full message or document contents
 
 RULES
-1. Before each action in ACTIONS_TO_RECORD, call `piqrypt_stamp_event` with `agent_id` = AGENT_ID (leave `previous_hash` out: several sessions may write to this agent, and the server chains for you) and
+1. Before each action in ACTIONS_TO_RECORD, call `piqrypt_stamp_event` with `agent_id` = AGENT_ID (leave `previous_hash` out: several sessions may write to this agent, and the server chains for you; pass `compact` true, so that the answer leaves out the 5 KB signed event, which stays retrievable with `piqrypt_search_events`) and
    `{"event_type":"decision","agent_version":"<AGENT_VERSION>","action":"<what>","target":"<identifier of the record or object>","basis":"<the customer request or rule that justifies it>"}`.
    Act only if the call returned an `event_hash`. If it failed, do not act, tell the customer that the action could not be recorded, and hand over to a human if the deployment provides one.
 2. After the action, record `{"event_type":"result","decision_hash":"<event_hash of the decision>","outcome":"success|failure","detail":"<short>"}`.

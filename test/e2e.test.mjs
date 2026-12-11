@@ -2371,6 +2371,379 @@ test('49. client information absent: unknown-client and a null version; tools/li
     });
   });
 
+// ═══ 1.8.0 lot 3: search filters, paging, compact stamp answer ══════════════════
+// Client names and session values are fake. Paging tests set the stored timestamps by hand so
+// that events of different agents share the same second.
+
+const search = (c, args) => c.tool('piqrypt_search_events', args);
+const where = (r) => r.json.events.map((e) => `${e.agent_id}#${e.position}`);
+function setTimestamps(home, agent, base) {
+  const files = agentStoreFiles(home, agent);
+  let position = 0;
+  for (const f of files) {
+    const data = JSON.parse(readFileSync(f, 'utf8'));
+    for (const ev of data) { position += 1; ev.timestamp = base + position; }
+    writeFileSync(f, JSON.stringify(data, null, 2), 'utf8');
+  }
+}
+function rawSearch(env, paramsText) {
+  const r = spawnSync(PY, ['-I', '-X', 'utf8', join(ROOT, 'src', 'python', 'bridge.py')],
+    { input: `{"command":"search","params":${paramsText}}`, env, encoding: 'utf8', timeout: 120000, windowsHide: true });
+  return lastJson(r.stdout || '');
+}
+
+// ── 50 ──────────────────────────────────────────────────────────────────────
+test('50. search filters: session, client, combined with the others; old events never match',
+  needsPython, LONG, async () => {
+    const home = newHome();
+    await withClient(envFor(home, { PIQRYPT_SESSION_ID: 'S-A' }), async (c) => {
+      await stampNoAgent(c, { event_type: 'decision', note: 'alpha' });
+      await stampNoAgent(c, { event_type: 'result', note: 'beta' });
+    }, { name: 'test-client-a', version: '1' });
+    await withClient(envFor(home, { PIQRYPT_SESSION_ID: 'S-B' }), async (c) => {
+      await stampNoAgent(c, { event_type: 'decision', note: 'gamma' });
+    }, { name: 'test-client-b', version: '1' });
+    for (let n = 1; n <= 4; n++) { // events as before lot 2, no _mcp
+      assert.ok(!runFault(envFor(home), 'legacy_events', 'stamp',
+        { agent_id: 'old-agent', payload: { event_type: 'decision', note: 'delta' + n } }).json.error);
+    }
+    // events written by other tools: _mcp, client or payload of another type
+    const editor = storeEditor(home, 'old-agent');
+    editor.modify(1, (ev) => { ev.payload._mcp = 'text'; });
+    editor.modify(2, (ev) => { ev.payload._mcp = { client: 5, session_id: 3 }; });
+    editor.modify(3, (ev) => { ev.payload._mcp = { client: { name: 7 }, session_id: ['env:s-a'] }; });
+
+    await withClient(envFor(home), async (c) => {
+      const count = async (args) => { const r = await search(c, args); assert.equal(r.isError, false, r.text); return r.json.total_matches; };
+      assert.equal(await count({}), 8);
+      assert.equal(await count({ session: 'env:s-a' }), 2);
+      assert.equal(await count({ session: 'env:s-b' }), 1);
+      assert.equal(await count({ session: 'ENV:S-A' }), 0); // case-sensitive
+      assert.equal(await count({ session: 'S-A' }), 0); // the stored value, not the raw one
+      assert.equal(await count({ session: 'env:s-' }), 0); // exact, not a prefix
+      assert.equal(await count({ client: 'test-client-a' }), 2);
+      assert.equal(await count({ client: 'Test-Client-A' }), 0);
+      assert.equal(await count({ client: 'default-test-client-a' }), 0); // the name, not the label
+      assert.equal(await count({ client: 'unknown-client' }), 0);
+      // combined with the existing filters
+      assert.equal(await count({ session: 'env:s-a', event_type: 'decision' }), 1);
+      assert.equal(await count({ session: 'env:s-a', contains: 'BETA' }), 1);
+      assert.equal(await count({ client: 'test-client-a', session: 'env:s-b' }), 0);
+      assert.equal(await count({ client: 'test-client-b', session: 'env:s-b', event_type: 'decision', contains: 'gamma' }), 1);
+      assert.equal(await count({ event_type: 'decision' }), 6);
+      assert.equal(await count({ event_type: 'decision', client: 'test-client-a' }), 1);
+      assert.equal(await count({ agent_id: 'old-agent', session: 'env:s-a' }), 0);
+      assert.equal(await count({ agent_id: 'default-test-client-a', client: 'test-client-a' }), 2);
+      assert.equal(await count({ agent_id: 'default-test-client-b', client: 'test-client-a' }), 0);
+      // two default agents, agent_id omitted: each result names its own agent
+      const a = await search(c, { client: 'test-client-a' });
+      assert.deepEqual([...new Set(a.json.events.map((e) => e.agent_id))], ['default-test-client-a']);
+      const b = await search(c, { client: 'test-client-b' });
+      assert.deepEqual(where(b), ['default-test-client-b#1']);
+      // the old events are found by the other filters, never by session or client
+      assert.equal(await count({ agent_id: 'old-agent' }), 4);
+      assert.equal(await count({ agent_id: 'old-agent', contains: 'delta1' }), 1);
+    });
+  });
+
+// ── 51 ──────────────────────────────────────────────────────────────────────
+test('51. search parameters: bad types are errors naming the parameter; empty and null are "not given"',
+  needsPython, LONG, async () => {
+    const home = newHome();
+    const env = envFor(home);
+    await withClient(env, async (c) => {
+      for (let n = 1; n <= 3; n++) await stamp(c, 'tp', { event_type: 'decision', n });
+    }, { name: 'test-client-a', version: '1' });
+    await withClient(env, async (c) => {
+      const base = await search(c, {});
+      assert.equal(base.json.total_matches, 3);
+      for (const [args, text] of [
+        [{ session: 5 }, /session must be a string/],
+        [{ session: false }, /session must be a string/],
+        [{ session: ['env:x'] }, /session must be a string/],
+        [{ client: {} }, /client must be a string/],
+        [{ client: 0 }, /client must be a string/],
+        [{ offset: -1 }, /offset must be an integer >= 0/],
+        [{ offset: '3' }, /offset must be an integer >= 0/],
+        [{ offset: true }, /offset must be an integer >= 0/],
+        [{ offset: false }, /offset must be an integer >= 0/],
+        [{ offset: 1.5 }, /offset must be an integer >= 0/],
+        [{ offset: {} }, /offset must be an integer >= 0/],
+      ]) {
+        const r = await search(c, args);
+        assert.equal(r.isError, true, JSON.stringify(args));
+        assert.match(r.text, text, JSON.stringify(args));
+      }
+      for (const args of [{ session: '' }, { session: null }, { client: '' }, { client: null },
+        { offset: null }, { offset: 0 }, { session: '', client: null, offset: null }]) {
+        const r = await search(c, args);
+        assert.equal(r.isError, false, JSON.stringify(args));
+        assert.equal(r.json.total_matches, 3, JSON.stringify(args));
+        assert.equal(r.json.count, 3);
+        assert.equal(r.json.offset, 0);
+      }
+    });
+    // 10.0 is an integer-valued number: accepted (JSON.stringify cannot write it, so send the text)
+    const ok = rawSearch(env, '{"offset":1.0}');
+    assert.ok(!ok.error, ok.error);
+    assert.equal(ok.offset, 1);
+    assert.equal(ok.count, 2);
+    const far = rawSearch(env, '{"offset":10.0}');
+    assert.ok(!far.error, far.error);
+    assert.equal(far.offset, 10);
+    assert.deepEqual(far.events, []);
+    assert.equal(far.next_offset, null);
+    assert.match(rawSearch(env, '{"offset":1.25}').error, /offset must be an integer >= 0/);
+  });
+
+// ── 52 ──────────────────────────────────────────────────────────────────────
+test('52. paging: pages concatenate to the unpaged list, across agents sharing the same second',
+  needsPython, LONG, async () => {
+    const home = newHome();
+    const env = envFor(home);
+    await withClient(env, async (c) => {
+      for (let n = 1; n <= 5; n++) { await stamp(c, 'pg-a', { n }); await stamp(c, 'pg-b', { n }); }
+    });
+    setTimestamps(home, 'pg-a', 1700000000);
+    setTimestamps(home, 'pg-b', 1700000000); // same second AND same position as pg-a
+    await withClient(env, async (c) => {
+      const all = await search(c, { limit: 1000 });
+      assert.equal(all.json.total_matches, 10);
+      assert.equal(all.json.next_offset, null);
+      assert.equal(all.json.offset, 0);
+      const expected = where(all);
+      assert.equal(new Set(expected).size, 10);
+      assert.deepEqual(where(await search(c, { limit: 1000 })), expected, 'the order is not stable');
+
+      for (const size of [3, 1, 4, 10, 7]) {
+        const got = [];
+        let offset = 0; let pages = 0;
+        while (offset !== null) {
+          const page = await search(c, { limit: size, offset });
+          assert.equal(page.isError, false, page.text);
+          assert.equal(page.json.offset, offset);
+          assert.equal(page.json.total_matches, 10);
+          got.push(...where(page));
+          const next = offset + page.json.count;
+          assert.equal(page.json.next_offset, next < 10 ? next : null, `size ${size} offset ${offset}`);
+          assert.equal(page.json.truncated, false);
+          offset = page.json.next_offset;
+          assert.ok(++pages <= 10, 'paging does not end');
+        }
+        assert.deepEqual(got, expected, `pages of ${size}`);
+      }
+      // beyond the end, and exactly at the end
+      for (const offset of [10, 11, 500]) {
+        const r = await search(c, { offset, limit: 3 });
+        assert.deepEqual(r.json.events, []);
+        assert.equal(r.json.count, 0);
+        assert.equal(r.json.next_offset, null);
+        assert.equal(r.json.total_matches, 10);
+        assert.equal(r.json.truncated, false);
+      }
+      // paging with a filter: total_matches counts after the filters, before offset and limit
+      const filtered = await search(c, { agent_id: 'pg-a', limit: 2, offset: 1 });
+      assert.equal(filtered.json.total_matches, 5);
+      assert.deepEqual(where(filtered), ['pg-a#4', 'pg-a#3']);
+      assert.equal(filtered.json.next_offset, 3);
+    });
+  });
+
+// ── 53 ──────────────────────────────────────────────────────────────────────
+test('53. paging under the byte limit: next_offset follows the events actually returned',
+  needsPython, LONG, async () => {
+    const home = newHome();
+    const env = envFor(home);
+    await withClient(env, async (c) => {
+      for (let n = 1; n <= 5; n++) {
+        const r = await stamp(c, 'bulk', { n, filler: String.fromCharCode(96 + n).repeat(120 * 1024) });
+        assert.equal(r.isError, false, r.text);
+      }
+    });
+    await withClient(env, async (c) => {
+      const first = await search(c, { agent_id: 'bulk', full: true, limit: 10 });
+      assert.equal(first.json.truncated, true);
+      assert.ok(first.json.count >= 1 && first.json.count < 5, `count ${first.json.count}`);
+      assert.equal(first.json.next_offset, first.json.count, 'offset + count, never offset + limit');
+      assert.ok(first.json.next_offset < 10);
+      assert.equal(first.json.note, undefined);
+      assert.ok(first.text.length <= 512 * 1024 + 4096);
+      const got = [];
+      let offset = 0; let pages = 0;
+      while (offset !== null) {
+        const page = await search(c, { agent_id: 'bulk', full: true, limit: 10, offset });
+        assert.equal(page.isError, false, page.text);
+        assert.ok(page.json.count >= 1);
+        assert.equal(page.json.next_offset,
+          offset + page.json.count < 5 ? offset + page.json.count : null);
+        got.push(...where(page));
+        offset = page.json.next_offset;
+        assert.ok(++pages <= 5);
+      }
+      assert.deepEqual(got, ['bulk#5', 'bulk#4', 'bulk#3', 'bulk#2', 'bulk#1']);
+      // without full the five fit in one answer
+      const light = await search(c, { agent_id: 'bulk', limit: 10 });
+      assert.equal(light.json.count, 5);
+      assert.equal(light.json.truncated, false);
+      assert.equal(light.json.next_offset, null);
+    });
+  });
+
+// ── 54 ──────────────────────────────────────────────────────────────────────
+test('54. one result larger than the answer limit is skipped with a note, and paging ends',
+  needsPython, LONG, async () => {
+    const home = newHome();
+    const env = envFor(home);
+    const room = 256 * 1024 - 8;
+    await withClient(env, async (c) => {
+      assert.equal((await stamp(c, 'huge', { n: 1 })).isError, false);
+      const giant = await stamp(c, 'huge', { p: 'x'.repeat(room - 200) });
+      assert.equal(giant.isError, false, giant.text);
+      assert.equal((await stamp(c, 'huge', { n: 3 })).isError, false);
+    });
+    await withClient(env, async (c) => {
+      const pages = [];
+      let offset = 0;
+      while (offset !== null) {
+        const page = await search(c, { agent_id: 'huge', full: true, limit: 10, offset });
+        assert.equal(page.isError, false, page.text);
+        pages.push(page.json);
+        assert.ok(page.json.next_offset === null || page.json.next_offset > offset, 'no progress: a loop');
+        offset = page.json.next_offset;
+        assert.ok(pages.length <= 4, 'paging does not end');
+      }
+      assert.deepEqual(pages.map((p) => p.offset), [0, 1, 2]);
+      assert.deepEqual(pages.map((p) => where({ json: p })), [['huge#3'], [], ['huge#1']]);
+      assert.equal(pages[0].truncated, true);
+      assert.equal(pages[0].note, undefined);
+      assert.equal(pages[0].next_offset, 1);
+      assert.equal(pages[1].count, 0);
+      assert.equal(pages[1].truncated, true);
+      assert.equal(pages[1].next_offset, 2);
+      assert.match(pages[1].note, /larger than the answer limit/);
+      assert.match(pages[1].note, /agent_id huge, position 2/);
+      assert.match(pages[1].note, /retry without full/);
+      assert.equal(pages[2].next_offset, null);
+      assert.equal(pages[2].note, undefined);
+      // the oversized result as the very last match: still a note, and nothing more to page
+      const last = await search(c, { agent_id: 'huge', full: true, limit: 1, offset: 1 });
+      assert.equal(last.json.count, 0);
+      assert.equal(last.json.next_offset, 2);
+      // without full the same event is returned
+      const light = await search(c, { agent_id: 'huge', limit: 10 });
+      assert.equal(light.json.count, 3);
+      assert.equal(light.json.note, undefined);
+    });
+  });
+
+// ── 55 ──────────────────────────────────────────────────────────────────────
+test('55. compact stamp answer: only true drops the event; the stored event is the same',
+  needsPython, LONG, async () => {
+    const home = newHome();
+    await withClient(envFor(home), async (c) => {
+      const full = await stamp(c, 'cp', { n: 1 });
+      const compact = await stamp(c, 'cp', { n: 2 }, { compact: true });
+      assert.equal(compact.isError, false, compact.text);
+      assert.deepEqual(Object.keys(full.json).filter((k) => k !== 'event'), Object.keys(compact.json),
+        'the compact answer has every key of the default answer except event');
+      assert.equal('event' in compact.json, false);
+      assert.ok(full.json.event);
+      for (const k of ['agent_id', 'cryptographic_agent_id', 'algorithm', 'key_protection', 'key_source', 'key_warning']) {
+        assert.equal(compact.json[k], full.json[k], k);
+      }
+      assert.equal(compact.json.position, 2);
+      assert.equal(compact.json.previous_hash, full.json.event_hash, 'compact chains on the previous event');
+      assert.ok(compact.text.length < full.text.length / 2);
+
+      for (const [i, value] of [false, 'true', 1, 'yes', null].entries()) {
+        const r = await stamp(c, 'cp', { n: 10 + i }, { compact: value });
+        assert.equal(r.isError, false, r.text);
+        assert.ok(r.json.event, `compact ${JSON.stringify(value)} must give the full answer`);
+      }
+      assert.ok((await stamp(c, 'cp', { n: 20 })).json.event, 'absent: the full answer');
+
+      // the compact event is stored, signed and chained exactly like the others
+      const found = await search(c, { agent_id: 'cp', full: true, limit: 100 });
+      const stored = found.json.events.find((e) => e.event_hash === compact.json.event_hash);
+      assert.ok(stored && stored.position === 2);
+      assert.deepEqual(Object.keys(stored.event).sort(), Object.keys(full.json.event).sort());
+      assert.equal(stored.event.previous_hash, full.json.event_hash);
+      assert.deepEqual(stored.event.payload.n, 2);
+      assert.ok(stored.event.payload._mcp);
+      const v = await c.tool('piqrypt_verify_chain', { agent_id: 'cp' });
+      assert.equal(v.json.valid, true);
+      assert.equal(v.json.events_checked, 8);
+      // a compact event is found again from the answer alone
+      const again = await search(c, { agent_id: compact.json.agent_id, contains: '"n": 2' });
+      assert.ok(again.json.events.some((e) => e.event_hash === compact.json.event_hash));
+    });
+  });
+
+// ── 56 ──────────────────────────────────────────────────────────────────────
+test('56. tools/list: new properties, unchanged required lists; search defaults add only offset and next_offset',
+  needsPython, LONG, async () => {
+    const home = newHome();
+    await withClient(envFor(home), async (c) => {
+      const list = await c.request('tools/list');
+      const tool = (n) => list.tools.find((t) => t.name === n);
+      const s = tool('piqrypt_search_events').inputSchema;
+      assert.equal(s.properties.session.type, 'string');
+      assert.equal(s.properties.client.type, 'string');
+      assert.equal(s.properties.offset.type, 'integer');
+      assert.equal(s.properties.offset.minimum, 0);
+      assert.equal(s.properties.offset.default, 0);
+      assert.equal(s.required, undefined, 'search has no required list');
+      assert.deepEqual(tool('piqrypt_stamp_event').inputSchema.required, ['payload']);
+      assert.equal(tool('piqrypt_stamp_event').inputSchema.properties.compact.type, 'boolean');
+      assert.match(tool('piqrypt_stamp_event').description, /compact true/);
+      assert.match(tool('piqrypt_stamp_event').inputSchema.properties.compact.description, /piqrypt_search_events/);
+      assert.deepEqual(tool('piqrypt_verify_chain').inputSchema.required, []);
+      assert.deepEqual(tool('piqrypt_export_audit').inputSchema.required, ['agent_id']);
+      assert.match(tool('piqrypt_search_events').description, /next_offset/);
+
+      for (let n = 1; n <= 3; n++) await stamp(c, 'df', { n });
+      const r = await search(c, {});
+      assert.deepEqual(Object.keys(r.json).sort(),
+        ['count', 'events', 'full', 'next_offset', 'offset', 'order', 'total_matches', 'truncated']);
+      assert.equal(r.json.offset, 0);
+      assert.equal(r.json.next_offset, null);
+      assert.equal(r.json.truncated, false);
+      assert.deepEqual(Object.keys(r.json.events[0]).sort(),
+        ['agent_id', 'event_hash', 'event_type', 'payload', 'position', 'timestamp']);
+      const some = await search(c, { limit: 2 });
+      assert.equal(some.json.count, 2);
+      assert.equal(some.json.next_offset, 2);
+      assert.equal(some.json.total_matches, 3);
+    });
+  });
+
+// ── 57 ──────────────────────────────────────────────────────────────────────
+test('57. an event too large for the answer even without full: note naming piqrypt_export_audit',
+  needsPython, LONG, async () => {
+    const home = newHome();
+    await withClient(envFor(home), async (c) => {
+      // about 200 KB of text, under the payload limit; escaped to ASCII in the answer it exceeds 512 KiB
+      const r = await stamp(c, 'accents', { text: '\u00e9'.repeat(100000) });
+      assert.equal(r.isError, false, r.text);
+      const page = await search(c, { agent_id: 'accents' });
+      assert.equal(page.isError, false, page.text);
+      assert.equal(page.json.count, 0);
+      assert.deepEqual(page.json.events, []);
+      assert.equal(page.json.truncated, true);
+      assert.equal(page.json.total_matches, 1);
+      assert.equal(page.json.next_offset, null);
+      assert.match(page.json.note, /even without full/);
+      assert.match(page.json.note, /agent_id accents, position 1/);
+      assert.match(page.json.note, /piqrypt_export_audit/);
+      assert.ok(!/retry without full/.test(page.json.note));
+      const exported = await c.tool('piqrypt_export_audit', { agent_id: 'accents' });
+      assert.equal(exported.isError, false, exported.text);
+      assert.ok(exported.json.path);
+      assert.equal(exported.json.events_count, 1);
+      assert.equal(JSON.parse(readFileSync(exported.json.path, 'utf8')).events.length, 1);
+    });
+  });
+
 // ── real home untouched ─────────────────────────────────────────────────────
 after(() => {
   assert.equal(snapshot(join(REAL_HOME, '.piqrypt')), REAL_BEFORE.piqrypt, 'the real .piqrypt changed');
