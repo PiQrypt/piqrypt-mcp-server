@@ -56,7 +56,7 @@ const PACKAGE_VERSION: string = JSON.parse(
 const tools: Tool[] = [
   {
     name: 'piqrypt_stamp_event',
-    description: 'Record an agent decision as a signed, hash-chained event. Each event is signed with hybrid Ed25519 + ML-DSA-65 (a FIPS 204 algorithm) and linked to the previous event of the same agent_id; the first event of an agent starts its chain. Keys are generated and kept locally, encrypted at rest: the secret that opens them is kept in this machine\'s OS keystore, or comes from PIQRYPT_KEY_PASSPHRASE when it is set. A new agent is refused when neither is available, unless PIQRYPT_UNSAFE_ALLOW_CLEAR_KEYS=1 stores its keys unencrypted. Returns the event hash, its position in the chain, whether the keys are encrypted at rest (key_protection) and where their secret is kept (key_source: os-keystore, env or none); when the keys are not encrypted, the answer carries a key_warning. Pass compact true for a short answer. Omit agent_id unless the user names an agent. Every event carries a reserved _mcp key added by the server (client name and version as the client declared them, and a session id): signed, but not authenticated. The recorded time is this machine\'s clock; the free edition has no third-party timestamp.',
+    description: 'Record an agent decision as a signed, hash-chained event. Each event is signed with hybrid Ed25519 + ML-DSA-65 (a FIPS 204 algorithm) and linked to the previous event of the same agent_id; the first event of an agent starts its chain. Keys are generated and kept locally, encrypted at rest: the secret that opens them is kept in this machine\'s OS keystore, or comes from PIQRYPT_KEY_PASSPHRASE when it is set. A new agent is refused when neither is available, unless PIQRYPT_UNSAFE_ALLOW_CLEAR_KEYS=1 stores its keys unencrypted. Returns the event hash, its position in the chain, whether the keys are encrypted at rest (key_protection) and where their secret is kept (key_source: os-keystore, env or none); when the keys are not encrypted, the answer carries a key_warning. Pass compact true for a short answer. Optional refs (up to 8 {agent_id, event_hash}) tie the event to events of other agents of this store. Omit agent_id unless the user names an agent. Every event carries a reserved _mcp key added by the server (client name and version as the client declared them, and a session id): signed, but not authenticated. The recorded time is this machine\'s clock; the free edition has no third-party timestamp.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -71,6 +71,20 @@ const tools: Tool[] = [
         previous_hash: {
           type: 'string',
           description: 'Optional hash of the previous event. Must equal the current chain tip, otherwise the call is refused.',
+        },
+        refs: {
+          type: 'array',
+          maxItems: 8,
+          description: 'Optional cross references: up to 8 events of other agents of this store that this event points to. Each item is {agent_id, event_hash} with the full event hash (128 lowercase hexadecimal characters) returned by piqrypt_stamp_event or piqrypt_search_events. Every reference is checked before anything is written: the agent must exist here and its chain must contain that event; a reference to the agent being stamped, or a duplicate, is refused. Recorded and signed in the _mcp key. It proves that the event existed in this local store when this one was stamped; it does not authenticate the client.',
+          items: {
+            type: 'object',
+            properties: {
+              agent_id: { type: 'string', description: 'Label of the referenced agent' },
+              event_hash: { type: 'string', description: 'Full hash of the referenced event' },
+            },
+            required: ['agent_id', 'event_hash'],
+            additionalProperties: false,
+          },
         },
         compact: {
           type: 'boolean',
@@ -224,6 +238,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
           payload: args.payload,
           previous_hash: args.previous_hash,
           compact: args.compact === true,
+          refs: args.refs,
           client_name: client?.name,
           client_version: client?.version,
           session_id: sessionId(),

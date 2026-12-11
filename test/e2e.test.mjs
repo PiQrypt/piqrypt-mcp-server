@@ -2744,6 +2744,267 @@ test('57. an event too large for the answer even without full: note naming piqry
     });
   });
 
+// ═══ 1.8.0 lot 4: cross references between identities ══════════════════════════
+
+const ref = (r) => ({ agent_id: r.json.agent_id, event_hash: r.json.event_hash });
+const fresh = async (c, agent, n = 1) => {
+  const r = await stamp(c, agent, { n }, { compact: true });
+  assert.equal(r.isError, false, r.text);
+  return r;
+};
+
+// ── 58 ──────────────────────────────────────────────────────────────────────
+test('58. a reference is recorded, signed, in the given order; 8 accepted, 9 refused',
+  needsPython, LONG, async () => {
+    const home = newHome();
+    await withClient(envFor(home), async (c) => {
+      const a1 = await fresh(c, 'ra', 1);
+      const a2 = await fresh(c, 'ra', 2);
+      const b1 = await fresh(c, 'rb', 1);
+      assert.match(a1.json.event_hash, /^[0-9a-f]{128}$/);
+
+      const plain = await stamp(c, 'citer', { n: 0 });
+      const one = await stamp(c, 'citer', { n: 1 }, { refs: [ref(a1)] });
+      assert.equal(one.isError, false, one.text);
+      assert.deepEqual(Object.keys(one.json), Object.keys(plain.json), 'the answer has no new key');
+      const meta = mcpOf(one);
+      assert.deepEqual(Object.keys(meta), ['client', 'session_id', 'refs']);
+      assert.deepEqual(meta.refs, [{
+        agent_id: a1.json.cryptographic_agent_id, label: 'ra', event_hash: a1.json.event_hash, position: 1,
+      }]);
+      assert.deepEqual(Object.keys(meta.refs[0]), ['agent_id', 'label', 'event_hash', 'position']);
+
+      // several references, in the order given, two events of the same agent allowed
+      const many = await stamp(c, 'citer', { n: 2 }, { refs: [ref(b1), ref(a2), ref(a1)] });
+      assert.equal(many.isError, false, many.text);
+      assert.deepEqual(mcpOf(many).refs.map((r) => [r.label, r.position]), [['rb', 1], ['ra', 2], ['ra', 1]]);
+      assert.equal(mcpOf(many).refs[1].agent_id, a2.json.cryptographic_agent_id);
+      assert.notEqual(mcpOf(many).refs[0].agent_id, mcpOf(many).refs[1].agent_id);
+
+      // exactly 8 accepted, 9 refused
+      const pool = [];
+      for (let n = 3; n <= 11; n++) pool.push(ref(await fresh(c, 'rc', n)));
+      const eight = await stamp(c, 'citer', { n: 3 }, { refs: pool.slice(0, 8) });
+      assert.equal(eight.isError, false, eight.text);
+      assert.equal(mcpOf(eight).refs.length, 8);
+      const nine = await stamp(c, 'citer', { n: 4 }, { refs: pool });
+      assert.equal(nine.isError, true);
+      assert.match(nine.text, /refs has 9 items: at most 8/);
+
+      // the event is signed with the references inside, and the chain verifies
+      const v = await c.tool('piqrypt_verify_chain', { agent_id: 'citer' });
+      assert.equal(v.json.valid, true);
+      assert.equal(v.json.events_checked, 4);
+      for (const agent of ['ra', 'rb', 'rc']) assert.equal((await c.tool('piqrypt_verify_chain', { agent_id: agent })).json.valid, true);
+    });
+  });
+
+// ── 59 ──────────────────────────────────────────────────────────────────────
+test('59. refused references name the failing item and say why',
+  needsPython, LONG, async () => {
+    const home = newHome();
+    await withClient(envFor(home), async (c) => {
+      const a1 = await fresh(c, 'ra', 1);
+      const b1 = await fresh(c, 'rb', 1);
+      const good = ref(a1);
+      const self = await stampNoAgent(c, { n: 1 });
+      assert.equal(self.json.agent_id, 'default-e2e');
+      const h = a1.json.event_hash;
+      const cases = [
+        ['unknown agent', 'sink', [good, { agent_id: 'nobody', event_hash: h }], /refs\[1\]: unknown agent nobody in this store/],
+        ['unknown hash', 'sink', [{ agent_id: 'ra', event_hash: '0'.repeat(128) }], /refs\[0\]: no event with this hash in the chain of agent ra/],
+        ['hash of another agent', 'sink', [{ agent_id: 'rb', event_hash: h }], /refs\[0\]: no event with this hash/],
+        ['uppercase', 'sink', [good, { agent_id: 'ra', event_hash: h.toUpperCase() }], /refs\[1\]: event_hash must be a full event hash/],
+        ['short', 'sink', [{ agent_id: 'ra', event_hash: h.slice(0, 64) }], /refs\[0\]: event_hash must be a full event hash/],
+        ['prefix', 'sink', [{ agent_id: 'ra', event_hash: h.slice(0, 12) }], /refs\[0\]: event_hash must be a full event hash/],
+        ['number', 'sink', [{ agent_id: 'ra', event_hash: 123 }], /refs\[0\]: event_hash must be a full event hash/],
+        ['null hash', 'sink', [{ agent_id: 'ra', event_hash: null }], /refs\[0\]: event_hash must be a full event hash/],
+        ['bad label', 'sink', [{ agent_id: 'bad id!', event_hash: h }], /refs\[0\]: invalid agent_id/],
+        ['label not text', 'sink', [{ agent_id: 5, event_hash: h }], /refs\[0\]: invalid agent_id/],
+        ['own agent', 'ra', [{ agent_id: 'rb', event_hash: b1.json.event_hash }, { agent_id: 'ra', event_hash: h }], /refs\[1\]: it refers to the agent being stamped \(ra\)/],
+        ['duplicate', 'sink', [good, ref(b1), good], /refs\[2\]: duplicate of refs\[0\]/],
+        ['extra key', 'sink', [good, { ...ref(b1), note: 'x' }], /refs\[1\]: unexpected key 'note'/],
+        ['missing hash', 'sink', [{ agent_id: 'ra' }], /refs\[0\]: missing key 'event_hash'/],
+        ['missing agent', 'sink', [good, good, { event_hash: h }], /refs\[2\]: missing key 'agent_id'/],
+        ['item not an object', 'sink', ['text'], /refs\[0\]: must be an object/],
+        ['item null', 'sink', [good, null], /refs\[1\]: must be an object/],
+        ['not an array: text', 'sink', 'ra', /refs must be an array/],
+        ['not an array: object', 'sink', good, /refs must be an array/],
+        ['not an array: number', 'sink', 5, /refs must be an array/],
+        ['not an array: false', 'sink', false, /refs must be an array/],
+      ];
+      for (const [name, agent, refs, expected] of cases) {
+        const r = await stamp(c, agent, { n: 9 }, { refs });
+        assert.equal(r.isError, true, name);
+        assert.match(r.text, expected, name);
+        assert.ok(!/[0-9a-f]{128}/.test(r.text), `${name}: a hash value was echoed`);
+      }
+      // the default agent referencing itself, with agent_id omitted
+      const selfRef = await stampNoAgent(c, { n: 2 }, { refs: [good, ref(self)] });
+      assert.equal(selfRef.isError, true);
+      assert.match(selfRef.text, /refs\[1\]: it refers to the agent being stamped \(default-e2e\)/);
+      // the reserved key is still refused, with valid references
+      const reserved = await stamp(c, 'sink', { _mcp: {} }, { refs: [good] });
+      assert.equal(reserved.isError, true);
+      assert.match(reserved.text, /_mcp is reserved/);
+      // two different events of the same agent are not a duplicate
+      const a2 = await fresh(c, 'ra', 2);
+      const ok = await stamp(c, 'sink', { n: 1 }, { refs: [good, ref(a2)] });
+      assert.equal(ok.isError, false, ok.text);
+    });
+  });
+
+// ── 60 ──────────────────────────────────────────────────────────────────────
+test('60. a refused call leaves no trace: no agent, no keystore entry, no event',
+  needsPython, LONG, async () => {
+    const home = newHome();
+    const env = fakeEnv(home);
+    await withClient(env, async (c) => {
+      const a1 = await fresh(c, 'ra', 1);
+      const entriesBefore = JSON.stringify(storeEntries(home));
+      assert.equal(storeEntries(home).length, 1);
+      const bad = [{ agent_id: 'ra', event_hash: '1'.repeat(128) }];
+      const good = ref(a1);
+
+      // a NEW agent_id with a bad reference, and a new default agent
+      const created = await stamp(c, 'brand-new', { n: 1 }, { refs: [good, ...bad] });
+      assert.equal(created.isError, true);
+      assert.equal(existsSync(agentDirOf(home, 'brand-new')), false);
+      const viaDefault = await stampNoAgent(c, { n: 1 }, { refs: bad });
+      assert.equal(viaDefault.isError, true);
+      assert.equal(existsSync(agentDirOf(home, 'default-e2e')), false);
+      const selfDefault = await stampNoAgent(c, { n: 1 }, { refs: [{ agent_id: 'default-e2e', event_hash: a1.json.event_hash }] });
+      assert.equal(selfDefault.isError, true);
+      assert.equal(existsSync(agentDirOf(home, 'default-e2e')), false);
+      assert.equal(JSON.stringify(storeEntries(home)), entriesBefore, 'a keystore entry was created or changed');
+      assert.equal(existsSync(join(home, '.aiss', 'agents', '.locks', 'brand-new')), false);
+
+      // an existing agent gets no event
+      await fresh(c, 'ra', 2);
+      const snap = snapshotDir(agentDirOf(home, 'ra'));
+      const refused = await stamp(c, 'ra', { n: 3 }, { refs: bad });
+      assert.equal(refused.isError, true);
+      assert.equal(snapshotDir(agentDirOf(home, 'ra')), snap);
+      assert.equal((await search(c, { agent_id: 'ra' })).json.total_matches, 2);
+      // referenced agents are not modified by being referenced
+      const ok = await stamp(c, 'cite-ra', { n: 1 }, { refs: [good] });
+      assert.equal(ok.isError, false, ok.text);
+      assert.equal(snapshotDir(agentDirOf(home, 'ra')), snap, 'a referenced agent was modified');
+      assert.equal(storeEntries(home).length, 2); // ra and cite-ra, each with its own entry
+    });
+  });
+
+// ── 61 ──────────────────────────────────────────────────────────────────────
+test('61. refs absent, null and [] give the same event content',
+  needsPython, LONG, async () => {
+    const home = newHome();
+    await withClient(envFor(home), async (c) => {
+      const a1 = await fresh(c, 'ra', 1);
+      void a1;
+      const variants = [{}, { refs: null }, { refs: [] }];
+      const events = [];
+      for (const extra of variants) {
+        const r = await stamp(c, 'same', { n: 1, text: 'x' }, extra);
+        assert.equal(r.isError, false, r.text);
+        events.push(r.json.event);
+        assert.deepEqual(Object.keys(mcpOf(r)), ['client', 'session_id']);
+        assert.equal(JSON.stringify(r.json.event.payload), JSON.stringify(events[0].payload));
+        assert.deepEqual(Object.keys(r.json), Object.keys((await stamp(c, 'same2', { n: 1 })).json));
+      }
+      // same keys in the signed event as well
+      assert.deepEqual(Object.keys(events[1]), Object.keys(events[0]));
+      assert.deepEqual(Object.keys(events[2]), Object.keys(events[0]));
+    });
+  });
+
+// ── 62 ──────────────────────────────────────────────────────────────────────
+test('62. references are signed; a pre-lot-2 event can be referenced; search finds the referencing event',
+  needsPython, LONG, async () => {
+    const home = newHome();
+    const env = envFor(home);
+    for (const n of [1, 2]) {
+      assert.ok(!runFault(env, 'legacy_events', 'stamp', { agent_id: 'oldie', payload: { n } }).json.error);
+    }
+    await withClient(env, async (c) => {
+      const found = await search(c, { agent_id: 'oldie', limit: 10 });
+      assert.equal(found.json.events.length, 2);
+      assert.equal(found.json.events[0].payload._mcp, undefined);
+      const target = found.json.events[0]; // position 2, no _mcp
+      assert.equal(target.position, 2);
+      const r = await stamp(c, 'newer', { n: 1 }, { refs: [{ agent_id: 'oldie', event_hash: target.event_hash }] });
+      assert.equal(r.isError, false, r.text);
+      assert.equal(mcpOf(r).refs[0].position, 2);
+      await stamp(c, 'newer', { n: 2 });
+      assert.equal((await c.tool('piqrypt_verify_chain', { agent_id: 'newer' })).json.valid, true);
+      assert.equal((await c.tool('piqrypt_verify_chain', { agent_id: 'oldie' })).json.valid, true);
+      // the references are inside the signed payload: search by hash finds the event that cites it
+      const citing = await search(c, { contains: target.event_hash });
+      assert.deepEqual(where(citing), ['newer#1']);
+      // verification checks one chain only: it does not follow references
+      const lone = await c.tool('piqrypt_verify_chain', { agent_id: 'newer' });
+      assert.equal(lone.json.valid, true);
+    });
+    // changing a recorded reference breaks the signature of the citing event
+    storeEditor(home, 'newer').modify(0, (ev) => { ev.payload._mcp.refs[0].position = 9; });
+    await withClient(env, async (c) => {
+      const v = await c.tool('piqrypt_verify_chain', { agent_id: 'newer' });
+      assert.equal(v.json.valid, false);
+      assert.equal((await c.tool('piqrypt_verify_chain', { agent_id: 'oldie' })).json.valid, true);
+    });
+  });
+
+// ── 63 ──────────────────────────────────────────────────────────────────────
+test('63. two processes referencing each other at the same time: no lock timeout, both chains verify',
+  needsPython, LONG, async () => {
+    const home = newHome();
+    const env = envFor(home);
+    const one = new Client(env);
+    const two = new Client(env);
+    try {
+      await one.init({ name: 'test-client-a', version: '1' });
+      await two.init({ name: 'test-client-b', version: '1' });
+      let tipA = ref(await fresh(one, 'cross-a', 0));
+      let tipB = ref(await fresh(two, 'cross-b', 0));
+      for (let round = 1; round <= 5; round++) {
+        const [ra, rb] = await Promise.all([
+          stamp(one, 'cross-a', { round }, { refs: [tipB], compact: true }),
+          stamp(two, 'cross-b', { round }, { refs: [tipA], compact: true }),
+        ]);
+        assert.equal(ra.isError, false, `round ${round}: ${ra.text}`);
+        assert.equal(rb.isError, false, `round ${round}: ${rb.text}`);
+        assert.equal(ra.json.position, round + 1);
+        assert.equal(rb.json.position, round + 1);
+        tipA = ref(ra); tipB = ref(rb);
+      }
+      for (const agent of ['cross-a', 'cross-b']) {
+        const v = await one.tool('piqrypt_verify_chain', { agent_id: agent });
+        assert.equal(v.json.valid, true, agent);
+        assert.equal(v.json.events_checked, 6);
+      }
+      assert.ok(!/lock|timed out|timeout/i.test(one.stderr + two.stderr), 'a lock problem was logged');
+    } finally { await one.close(); await two.close(); }
+  });
+
+// ── 64 ──────────────────────────────────────────────────────────────────────
+test('64. tools/list: refs in the stamp schema, required unchanged', async () => {
+  await withClient(envFor(newHome()), async (c) => {
+    const list = await c.request('tools/list');
+    const tool = list.tools.find((t) => t.name === 'piqrypt_stamp_event');
+    assert.deepEqual(tool.inputSchema.required, ['payload']);
+    const refs = tool.inputSchema.properties.refs;
+    assert.equal(refs.type, 'array');
+    assert.equal(refs.maxItems, 8);
+    assert.equal(refs.items.type, 'object');
+    assert.deepEqual(refs.items.required, ['agent_id', 'event_hash']);
+    assert.equal(refs.items.additionalProperties, false);
+    assert.deepEqual(Object.keys(refs.items.properties).sort(), ['agent_id', 'event_hash']);
+    assert.match(refs.description, /does not authenticate the client/);
+    assert.match(tool.description, /refs/);
+    assert.deepEqual(list.tools.map((t) => t.name).sort(),
+      ['piqrypt_export_audit', 'piqrypt_search_events', 'piqrypt_stamp_event', 'piqrypt_verify_chain']);
+  });
+});
+
 // ── real home untouched ─────────────────────────────────────────────────────
 after(() => {
   assert.equal(snapshot(join(REAL_HOME, '.piqrypt')), REAL_BEFORE.piqrypt, 'the real .piqrypt changed');

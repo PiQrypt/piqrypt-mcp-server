@@ -798,14 +798,114 @@ def _session_id(params):
     return value
 
 
-def _add_metadata(payload, client_name, client_version, params):
-    """A copy of the payload with the reserved _mcp key added last."""
+def _add_metadata(payload, client_name, client_version, params, refs=None):
+    """A copy of the payload with the reserved _mcp key added last. `refs` are the resolved
+    cross references (see _resolve_refs): recorded after client and session_id, only when there
+    is at least one."""
     payload = dict(payload)
-    payload[RESERVED_PAYLOAD_KEY] = {
+    meta = {
         "client": {"name": client_name, "version": client_version},
         "session_id": _session_id(params),
     }
+    if refs:
+        meta["refs"] = list(refs)
+    payload[RESERVED_PAYLOAD_KEY] = meta
     return payload
+
+
+# ── cross references between identities ──────────────────────────────────────
+
+MAX_REFS = 8
+EVENT_HASH_RE = re.compile(r"[0-9a-f]{128}")  # compute_event_hash of AISS-2.1: SHA-512, hex
+
+
+def _ref_error(index, text):
+    return BridgeError("refs[%d]: %s" % (index, text))
+
+
+def _short_key_names(keys):
+    return ", ".join(repr(str(k)[:40]) for k in sorted(keys, key=str)[:5])
+
+
+def _parse_refs(params):
+    """The refs parameter as a list of (agent label, event hash). None and [] mean no references.
+    Every error names the item by its index and never prints a payload or a key."""
+    refs = params.get("refs")
+    if refs is None or (isinstance(refs, list) and not refs):
+        return []
+    if not isinstance(refs, list):
+        raise BridgeError("refs must be an array of {agent_id, event_hash} objects")
+    if len(refs) > MAX_REFS:
+        raise BridgeError("refs has %d items: at most %d are allowed" % (len(refs), MAX_REFS))
+    parsed = []
+    for index, item in enumerate(refs):
+        if not isinstance(item, dict):
+            raise _ref_error(index, "must be an object with agent_id and event_hash")
+        missing = {"agent_id", "event_hash"} - set(item)
+        extra = set(item) - {"agent_id", "event_hash"}
+        if missing:
+            raise _ref_error(index, "missing key %s" % _short_key_names(missing))
+        if extra:
+            raise _ref_error(index, "unexpected key %s: only agent_id and event_hash are allowed"
+                             % _short_key_names(extra))
+        try:
+            label = _validate_agent_id(item["agent_id"])
+        except BridgeError as exc:
+            raise _ref_error(index, str(exc))
+        event_hash = item["event_hash"]
+        if not isinstance(event_hash, str) or not EVENT_HASH_RE.fullmatch(event_hash):
+            raise _ref_error(
+                index, "event_hash must be a full event hash: 128 lowercase hexadecimal "
+                "characters, as returned by piqrypt_stamp_event and piqrypt_search_events")
+        parsed.append((label, event_hash))
+    return parsed
+
+
+def _resolve_refs(parsed, own_label):
+    """Check every reference against the local store and return the records for _mcp.refs.
+
+    Nothing is created, locked for the agent being stamped, or written here. The agents are
+    visited one at a time, each under its own lock, taken and released before the next one: no
+    two agent locks are ever held together. Only public data is read: no key file, no keystore.
+    Chains are append-only, so a reference that is valid now stays valid."""
+    seen = {}
+    for index, (label, event_hash) in enumerate(parsed):
+        if label == own_label:
+            raise _ref_error(
+                index, "it refers to the agent being stamped (%s): previous_hash already links "
+                "its own events" % label)
+        if (label, event_hash) in seen:
+            raise _ref_error(index, "duplicate of refs[%d]" % seen[(label, event_hash)])
+        seen[(label, event_hash)] = index
+    by_agent = {}
+    for index, (label, _hash) in enumerate(parsed):
+        by_agent.setdefault(label, []).append(index)
+    resolved = [None] * len(parsed)
+    for label, indexes in by_agent.items():
+        first = indexes[0]
+        storage = _storage_name(label)
+        agent_dir = _agent_dir(storage)
+        try:
+            _check_marker(agent_dir, label)
+        except BridgeError as exc:
+            raise _ref_error(first, str(exc))
+        if _read_marker(agent_dir) is None or not _has_identity(agent_dir):
+            raise _ref_error(first, "unknown agent %s in this store" % label)
+        with _lock(storage):
+            identity = _read_identity(agent_dir)
+            chain = _load_chain(storage, identity["agent_id"])
+            positions = {}
+            for position, event in enumerate(chain, start=1):
+                positions.setdefault(_event_hash(event), position)
+        for index in indexes:
+            event_hash = parsed[index][1]
+            if event_hash not in positions:
+                raise _ref_error(index, "no event with this hash in the chain of agent %s" % label)
+            resolved[index] = {
+                "agent_id": identity["agent_id"], "label": label,
+                "event_hash": event_hash, "position": positions[event_hash],
+            }
+    return resolved
 
 
 # ── commands ─────────────────────────────────────────────────────────────────
@@ -827,7 +927,10 @@ def cmd_stamp(params):
             "version, session id). Remove it from the payload" % RESERVED_PAYLOAD_KEY)
     # Declared by the client process: signed, not authenticated. Added before the size check so
     # that the limit counts it.
-    payload = _add_metadata(payload, client_name, client_version, params)
+    parsed_refs = _parse_refs(params)
+    # Every reference is checked before anything is created or written for this agent.
+    refs = _resolve_refs(parsed_refs, label) if parsed_refs else None
+    payload = _add_metadata(payload, client_name, client_version, params, refs)
     if len(json.dumps(payload, ensure_ascii=False).encode("utf-8")) > MAX_PAYLOAD_BYTES:
         raise BridgeError("payload is larger than %d KiB" % (MAX_PAYLOAD_BYTES // 1024))
     supplied = params.get("previous_hash")

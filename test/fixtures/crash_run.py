@@ -68,7 +68,7 @@ for point in points:
     elif point == "ks_set_after":
         wrap(b, "_ks_set", after=lambda *a, **k: die())
     elif point == "legacy_events":
-        b._add_metadata = lambda payload, name, version, params: dict(payload)
+        b._add_metadata = lambda payload, name, version, params, refs=None: dict(payload)
     elif point == "ks_set_raise_after":
         wrap(b, "_ks_set", after=raise_boom)
     elif point == "ks_delete_before":

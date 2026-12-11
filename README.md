@@ -262,6 +262,11 @@ from tool arguments. (The full PiQrypt command line uses a different variable,
 - `previous_hash` (string, optional): must equal the current chain tip, otherwise the call is
   refused. Leave it out and the server chains for you. When several sessions or clients may write
   to the same agent, always leave it out: a value read earlier can be stale by the time it is used.
+- `refs` (array, optional): up to 8 references to events of other agents of this store, each
+  `{"agent_id": ..., "event_hash": ...}` with the full event hash (128 lowercase hexadecimal
+  characters, as returned by `piqrypt_stamp_event` and `piqrypt_search_events`; no prefix, no
+  uppercase). Absent, `null` or `[]` mean no references and the event is the same as without this
+  parameter. See [Cross references](#cross-references).
 - `compact` (boolean, default false): only `true` switches it on. The answer is then the same
   without the `event` key (the signed event, about 5 KB); the event is still signed, verified and
   stored exactly as before. `agent_id`, `position`, `event_hash` and `previous_hash` are enough to
@@ -288,6 +293,31 @@ Returns `agent_id`, `event_hash`, `previous_hash`, `position` (1 for the first e
 `key_source` (`env`, `os-keystore` or `none`), a `key_warning` text whenever `key_protection` is
 `none`, and the signed `event`. Stamping is
 serialized by a cross-process lock, so several clients can write to the same agent safely.
+
+#### Cross references
+
+`refs` links an event to events of other agents, for example when a decision of one agent rests on
+a result recorded by another. Every reference is checked **before anything is written**: the
+referenced agent must exist in this store, its chain must contain an event with exactly that
+hash, a reference to the agent being stamped (including the default agent when `agent_id` is
+omitted) is refused because `previous_hash` already links it, and so is a duplicate. Two
+different events of the same agent are allowed. An error names the failing item, for example
+`refs[2]: ...`, and a refused call leaves no trace: no new agent, no keystore entry, no event.
+Only public data of the referenced agents is read; no key is opened.
+
+The references are recorded in the signed `_mcp` key, after `client` and `session_id`, as
+`"refs": [{"agent_id": <cryptographic id>, "label": <agent_id as used here>, "event_hash": ...,
+"position": <1-based position in the referenced chain>}]`. They count toward the 256 KiB limit.
+
+**What a reference proves, and what it does not.** It proves that, when the event was stamped, the
+referenced event existed in this local store, and it ties the two chains together. It does not
+authenticate the client or the model, and when all the keys are held on one machine by one user it
+is a consistency check, not an independent witness.
+
+To find the events that reference a given event, use `piqrypt_search_events` with `contains` set
+to its `event_hash` (the references are inside the signed payload). Verifying a chain checks that
+chain only: `piqrypt_verify_chain` does not follow references and reads nothing of the agents they
+point to, so a valid chain says nothing about whether its references still resolve.
 
 ### `piqrypt_verify_chain`
 
