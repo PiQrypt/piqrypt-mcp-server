@@ -252,11 +252,32 @@ from tool arguments. (The full PiQrypt command line uses a different variable,
 
 ### `piqrypt_stamp_event`
 
-- `agent_id` (string, required): 1 to 64 characters among letters, digits, `_`, `.`, `-`. One
-  hybrid identity is created per `agent_id` on first use.
-- `payload` (object, required): up to 256 KiB.
+- `agent_id` (string, optional): 1 to 64 characters among letters, digits, `_`, `.`, `-`. One
+  hybrid identity is created per `agent_id` on first use, and the same `agent_id` always means the
+  same identity and the same chain, whatever the client. Omit it unless the user names an agent:
+  the events then go to a default agent of the calling client, named `default-` followed by the
+  client name as the client announced it (lowercase, characters outside `a-z 0-9 _ . -` replaced
+  by `-`, 32 characters at most; `default-unknown-client` when the client announced no name).
+- `payload` (object, required): up to 256 KiB, the `_mcp` key added by the server included.
 - `previous_hash` (string, optional): must equal the current chain tip, otherwise the call is
-  refused. Leave it out and the server chains for you.
+  refused. Leave it out and the server chains for you. When several sessions or clients may write
+  to the same agent, always leave it out: a value read earlier can be stale by the time it is used.
+
+**The reserved key `_mcp`.** The server adds one key, `_mcp`, to the payload of every new event,
+before signing: `{"client": {"name": ..., "version": ...}, "session_id": "<prefix>:<id>"}`. The client
+name and version are what the client process announced when it connected (`unknown-client` and
+`null` if it announced nothing); control characters are removed and the name is cut to 128
+characters, the version to 64. **These values are declared by the client process: they are signed,
+but not authenticated.** Anyone who can run a client can announce any name. A payload that
+contains an `_mcp` key is refused, never merged. Events recorded by earlier versions have no
+`_mcp` and verify exactly as before.
+
+**Session id.** One server process is one session. The id is, in this order: `env:<value>` from
+`PIQRYPT_SESSION_ID` if it is set; `ext:<value>` from the variable whose *name* is held in
+`PIQRYPT_SESSION_ENV`, if that variable is set; otherwise `run:<random id>` made when the server
+starts. Values are reduced to `a-z 0-9 _ . -` and 64 characters. The value of the variable named by
+`PIQRYPT_SESSION_ENV` is written into every signed event: never name a variable that holds a
+secret.
 
 Returns `agent_id`, `event_hash`, `previous_hash`, `position` (1 for the first event),
 `algorithm` (`AISS-2.1 Ed25519 + ML-DSA-65`), `key_protection` (`none` or `encrypted`),
@@ -310,6 +331,8 @@ The answer is capped at 512 KiB: results beyond it are left out and `truncated` 
 | `PIQRYPT_KEY_PASSPHRASE` | Secret that encrypts new agent keys on disk, taking precedence over the keystore (see above). Read from the environment only. |
 | `PIQRYPT_UNSAFE_ALLOW_CLEAR_KEYS` | Set to `1` to let a new agent be created with **unencrypted** keys when neither the passphrase nor a keystore is available. Unsafe; ignored when either is available. |
 | `PIQRYPT_PYTHON` | Python interpreter to use. Used only if it already has `aiss-standard` 2.1.0 or later with a working post-quantum backend; otherwise the dedicated environment is used. |
+| `PIQRYPT_SESSION_ID` | Session id signed into every event (`env:<value>`). Optional; without it the session is one server process. |
+| `PIQRYPT_SESSION_ENV` | Name of another environment variable whose value is the session id (`ext:<value>`). That value is signed into every event: never name a variable that holds a secret. |
 | `PIQRYPT_MCP_HOME` | Folder of the dedicated Python environment. Default: `~/.piqrypt-mcp` (the environment is `venv` inside it). |
 
 ## First run

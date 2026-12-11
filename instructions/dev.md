@@ -16,7 +16,7 @@ PARAMETERS (edit these)
 - NEVER_STORE: secrets, tokens, passwords, personal data, file contents
 
 RULES
-1. Before an action in IRREVERSIBLE, call `piqrypt_stamp_event` with `agent_id` = AGENT_ID and a payload like:
+1. Before an action in IRREVERSIBLE, call `piqrypt_stamp_event` with `agent_id` = AGENT_ID (leave `previous_hash` out: several sessions may write to this agent, and the server chains for you) and a payload like:
    `{"event_type":"decision","summary":"<what you are about to do>","reason":"<why, and who approved>","refs":["<branch, PR, ticket, file names>"]}`
    Proceed only if the call returned an `event_hash`. If it failed, stop, say so, and wait for the user.
 2. After the action, call it again with

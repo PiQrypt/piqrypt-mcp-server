@@ -143,9 +143,9 @@ class Client {
       this.proc.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n');
     });
   }
-  async init() {
+  async init(clientInfo = { name: 'e2e', version: '1' }) {
     const result = await this.request('initialize', {
-      protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'e2e', version: '1' },
+      protocolVersion: '2024-11-05', capabilities: {}, clientInfo,
     });
     this.proc.stdin.write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }) + '\n');
     return result;
@@ -161,9 +161,9 @@ class Client {
   }
 }
 
-async function withClient(env, fn) {
+async function withClient(env, fn, clientInfo) {
   const c = new Client(env);
-  try { await c.init(); return await fn(c); } finally { await c.close(); }
+  try { await c.init(clientInfo); return await fn(c); } finally { await c.close(); }
 }
 
 const stamp = (c, agent_id, payload, extra = {}) =>
@@ -2095,6 +2095,281 @@ test('42. runBackupSecret prints the secret exactly once, and nothing for a wron
   assert.deepEqual(calls, [{ command: 'restore_secret', params: { agent_id: 'agent.one', secret: SECRET } }]);
   assert.deepEqual(input.rawCalls, [true, false]);
 });
+
+// ═══ 1.8.0 lot 2: identity per client and signed metadata ═══════════════════════
+// Client names in these tests are fake. The server adds the reserved key _mcp to every new
+// event; an agent_id left out means "default-<client slug>".
+
+const mcpOf = (result) => result.json.event.payload._mcp;
+const stampNoAgent = (c, payload, extra = {}) => c.tool('piqrypt_stamp_event', { payload, ...extra });
+
+// ── 43 ──────────────────────────────────────────────────────────────────────
+test('43. client slug rules and the default agent label', needsPython, LONG, async () => {
+  const cases = [
+    ['test-client-a', 'test-client-a'],
+    ['Test-Client-A', 'test-client-a'],
+    ['My  Client!!', 'my-client'],
+    ['  spaced out  ', 'spaced-out'],
+    ['..dots..', 'dots'],
+    ['a.b_c-d', 'a.b_c-d'],
+    ['--x--y--', 'x-y'],
+    ['\u00dcn\u00ef', 'n'],
+    ['a'.repeat(100), 'a'.repeat(32)],
+    ['a'.repeat(31) + '-b', 'a'.repeat(31)], // cut at 32, then the trailing "-" goes
+    ['a'.repeat(31) + '.b', 'a'.repeat(31)], // a label cannot end with a dot
+    ['!!!', 'unknown-client'],
+    ['', 'unknown-client'],
+    ['...', 'unknown-client'],
+    [undefined, 'unknown-client'],
+  ];
+  const home = newHome();
+  const env = envFor(home);
+  for (const [name, slug] of cases) {
+    const r = runFault(env, '', 'stamp', { client_name: name, payload: { n: 1 }, session_id: 'run:abc' });
+    assert.ok(!r.json.error, `${JSON.stringify(name)}: ${r.json.error}`);
+    assert.equal(r.json.agent_id, `default-${slug}`, JSON.stringify(name));
+    assert.match(r.json.agent_id, /^[A-Za-z0-9_.-]{1,64}$/);
+    assert.ok(!r.json.agent_id.endsWith('.'));
+    assert.equal(r.json.event.payload._mcp.client.name, name === undefined || /^[\s]*$/.test(name) ? 'unknown-client' : name.trim());
+  }
+  // the same client name means the same agent: the chain continues
+  const again = runFault(env, '', 'stamp', { client_name: 'Test-Client-A', payload: { n: 2 }, session_id: 'run:abc' });
+  assert.equal(again.json.agent_id, 'default-test-client-a');
+  assert.equal(again.json.position, 2);
+});
+
+// ── 44 ──────────────────────────────────────────────────────────────────────
+test('44. no agent_id: a default agent per client, protected like any new agent; one session per process',
+  needsPython, LONG, async () => {
+    const home = newHome();
+    const env = fakeEnv(home);
+    const a = new Client(env);
+    try {
+      await a.init({ name: 'test-client-a', version: '1.2.3' });
+      const first = await stampNoAgent(a, { n: 1 });
+      assert.equal(first.isError, false, first.text);
+      assert.equal(first.json.agent_id, 'default-test-client-a');
+      assert.equal(first.json.position, 1);
+      assert.equal(first.json.key_protection, 'encrypted');
+      assert.equal(first.json.key_source, 'os-keystore'); // the keystore of lot 1, no special case
+      assert.equal(first.json.key_warning, undefined);
+      assert.deepEqual(Object.keys(mcpOf(first)), ['client', 'session_id']);
+      assert.deepEqual(mcpOf(first).client, { name: 'test-client-a', version: '1.2.3' });
+      assert.match(mcpOf(first).session_id, /^run:[0-9a-f]{16}$/);
+      assert.deepEqual(Object.keys(first.json.event.payload), ['n', '_mcp']); // added last
+      const second = await stampNoAgent(a, { n: 2 });
+      assert.equal(second.json.position, 2);
+      assert.equal(mcpOf(second).session_id, mcpOf(first).session_id, 'one process, one run id');
+      // an explicit agent_id in the same process: same session
+      const explicit = await stamp(a, 'named-agent', { n: 3 });
+      assert.equal(mcpOf(explicit).session_id, mcpOf(first).session_id);
+      var sessionA = mcpOf(first).session_id;
+    } finally { await a.close(); }
+
+    // a new process is a new session, same default agent for the same client name
+    const a2 = new Client(env);
+    try {
+      await a2.init({ name: 'test-client-a', version: '1.2.4' });
+      const third = await stampNoAgent(a2, { n: 3 });
+      assert.equal(third.json.agent_id, 'default-test-client-a');
+      assert.equal(third.json.position, 3);
+      assert.notEqual(mcpOf(third).session_id, sessionA);
+      assert.equal(mcpOf(third).client.version, '1.2.4');
+      const v = await a2.tool('piqrypt_verify_chain', { agent_id: 'default-test-client-a' });
+      assert.equal(v.json.valid, true);
+      assert.equal(v.json.events_checked, 3);
+    } finally { await a2.close(); }
+
+    // another client name: another agent
+    await withClient(env, async (c) => {
+      const r = await stampNoAgent(c, { n: 1 });
+      assert.equal(r.json.agent_id, 'default-test-client-b');
+      assert.equal(r.json.position, 1);
+    }, { name: 'Test Client B', version: '0.1' });
+    assert.equal(storeEntries(home).length, 3); // default-a, named-agent, default-b: one entry each
+  });
+
+// ── 45 ──────────────────────────────────────────────────────────────────────
+test('45. an explicit agent_id is the same identity and chain for every client, and an agent from before this lot is unchanged',
+  needsPython, LONG, async () => {
+    const home = newHome();
+    const env = envFor(home);
+    // two events as 1.7.0 recorded them: no _mcp
+    for (const n of [1, 2]) {
+      const r = runFault(env, 'legacy_events', 'stamp', { agent_id: 'old-agent', payload: { n, note: 'before' } });
+      assert.ok(!r.json.error, r.json.error);
+      assert.equal(r.json.event.payload._mcp, undefined);
+    }
+    let legacyExport;
+    await withClient(env, async (c) => { legacyExport = await exportAgent(c, 'old-agent'); }, { name: 'test-client-a', version: '1' });
+    const legacyEvents = legacyExport.archive.events;
+    assert.equal(legacyEvents.length, 2);
+
+    await withClient(env, async (c) => {
+      const r = await stamp(c, 'old-agent', { n: 3, note: 'after' });
+      assert.equal(r.isError, false, r.text);
+      assert.deepEqual(Object.keys(r.json).sort(), ['agent_id', 'algorithm', 'cryptographic_agent_id', 'event', 'event_hash',
+        'key_protection', 'key_source', 'key_warning', 'position', 'previous_hash']);
+      assert.equal(r.json.agent_id, 'old-agent');
+      assert.equal(r.json.position, 3);
+      // the payload is the caller's, plus _mcp and nothing else
+      assert.deepEqual(r.json.event.payload,
+        { n: 3, note: 'after', _mcp: { client: { name: 'test-client-a', version: '1' }, session_id: mcpOf(r).session_id } });
+      assert.equal(r.json.previous_hash, r.json.event.previous_hash);
+    }, { name: 'test-client-a', version: '1' });
+
+    // a second client writing to the same agent_id continues the same chain
+    await withClient(env, async (c) => {
+      const r = await stamp(c, 'old-agent', { n: 4 });
+      assert.equal(r.json.position, 4);
+      assert.deepEqual(mcpOf(r).client, { name: 'test-client-b', version: '9' });
+      // the old events are still without _mcp, and the mixed chain verifies, whole and by event list
+      const v = await c.tool('piqrypt_verify_chain', { agent_id: 'old-agent' });
+      assert.equal(v.json.valid, true);
+      assert.equal(v.json.events_checked, 4);
+      const archive = (await exportAgent(c, 'old-agent')).archive;
+      assert.equal(archive.events.length, 4);
+      assert.deepEqual(archive.events.map((e) => e.payload._mcp !== undefined), [false, false, true, true]);
+      assert.deepEqual(archive.events.slice(0, 2), legacyEvents, 'old events were rewritten');
+      assert.equal(archive.chain_verification?.valid ?? true, true);
+      const viaList = await c.tool('piqrypt_verify_chain', { events: archive.events, agent_id: 'old-agent' });
+      assert.equal(viaList.json.valid, true);
+      // search shows _mcp in the payload of the new events only
+      const found = await c.tool('piqrypt_search_events', { agent_id: 'old-agent', limit: 10 });
+      const withMeta = found.json.results.filter((e) => e.payload._mcp !== undefined);
+      assert.equal(withMeta.length, 2);
+      const byText = await c.tool('piqrypt_search_events', { agent_id: 'old-agent', contains: 'test-client-b' });
+      assert.equal(byText.json.results.length, 1);
+    }, { name: 'test-client-b', version: '9' });
+
+    // tampering with the signed metadata is detected
+    storeEditor(home, 'old-agent').modify(3, (ev) => { ev.payload._mcp.client.name = 'someone-else'; });
+    await withClient(env, async (c) => {
+      const v = await c.tool('piqrypt_verify_chain', { agent_id: 'old-agent' });
+      assert.equal(v.json.valid, false);
+    });
+  });
+
+// ── 46 ──────────────────────────────────────────────────────────────────────
+test('46. a payload with _mcp is refused; the size limit counts the metadata',
+  needsPython, LONG, async () => {
+    const home = newHome();
+    await withClient(envFor(home), async (c) => {
+      for (const bad of [{ _mcp: { client: { name: 'forged' } } }, { n: 1, _mcp: null }, { _mcp: {} }]) {
+        const r = await stamp(c, 'guard', bad);
+        assert.equal(r.isError, true);
+        assert.match(r.text, /_mcp is reserved/);
+        assert.match(r.text, /Remove it from the payload/);
+      }
+      // nothing was created, no event written
+      assert.equal(existsSync(agentDirOf(home, 'guard')), false);
+      // other keys that start with "_" or "mcp" are the caller's
+      const ok = await stamp(c, 'guard', { _mcp2: 1, mcp: 2, _MCP: 3 });
+      assert.equal(ok.isError, false, ok.text);
+      assert.deepEqual(Object.keys(ok.json.event.payload), ['_mcp2', 'mcp', '_MCP', '_mcp']);
+
+      // a payload that fits on its own but not with the metadata
+      const room = 256 * 1024 - 8; // bytes of {"p": "..."} around the string
+      const justFits = await stamp(c, 'guard', { p: 'x'.repeat(room - 200) });
+      assert.equal(justFits.isError, false, justFits.text);
+      const tooBig = await stamp(c, 'guard', { p: 'x'.repeat(room - 10) });
+      assert.equal(tooBig.isError, true);
+      assert.match(tooBig.text, /larger than 256 KiB/);
+      const exact = await stamp(c, 'guard', { p: 'x'.repeat(room) });
+      assert.equal(exact.isError, true); // exactly the limit before the key was added
+    });
+  });
+
+// ── 47 ──────────────────────────────────────────────────────────────────────
+test('47. session id: order of sources, sanitizing, one id per process', async () => {
+  const { resolveSessionId, slugify, sessionId } = await import(pathToFileURL(join(ROOT, 'dist', 'session.js')).href);
+  assert.equal(slugify('Abc DEF', 64), 'abc-def');
+  assert.equal(slugify('..a//b..', 64), 'a-b');
+  assert.equal(slugify('x'.repeat(100), 64).length, 64);
+  assert.equal(slugify('!!!', 64), '');
+
+  assert.equal(resolveSessionId({ PIQRYPT_SESSION_ID: 'Sess One' }), 'env:sess-one');
+  // PIQRYPT_SESSION_ID wins over the named variable
+  assert.equal(resolveSessionId({ PIQRYPT_SESSION_ID: 'first', PIQRYPT_SESSION_ENV: 'MY_VAR', MY_VAR: 'second' }), 'env:first');
+  assert.equal(resolveSessionId({ PIQRYPT_SESSION_ENV: 'MY_VAR', MY_VAR: 'Session/42' }), 'ext:session-42');
+  assert.equal(resolveSessionId({ PIQRYPT_SESSION_ENV: 'MY_VAR', MY_VAR: 'v'.repeat(200) }), `ext:${'v'.repeat(64)}`);
+  // the named variable is not set, empty, or unusable after sanitizing: next source
+  for (const env of [
+    { PIQRYPT_SESSION_ENV: 'MY_VAR' }, { PIQRYPT_SESSION_ENV: 'MY_VAR', MY_VAR: '' },
+    { PIQRYPT_SESSION_ENV: 'MY_VAR', MY_VAR: '!!!' }, { PIQRYPT_SESSION_ID: '###' },
+    { PIQRYPT_SESSION_ENV: 'not a name', 'not a name': 'x' }, {},
+  ]) {
+    assert.match(resolveSessionId(env), /^run:[0-9a-f]{16}$/, JSON.stringify(env));
+  }
+  assert.notEqual(resolveSessionId({}), resolveSessionId({}));
+  assert.equal(sessionId(), sessionId());
+});
+
+// ── 48 ──────────────────────────────────────────────────────────────────────
+test('48. session id reaches the signed metadata, and the client text is cleaned',
+  needsPython, LONG, async () => {
+    const home = newHome();
+    await withClient(envFor(home, { PIQRYPT_SESSION_ID: 'Test Session 1' }), async (c) => {
+      const r = await stampNoAgent(c, { n: 1 });
+      assert.equal(mcpOf(r).session_id, 'env:test-session-1');
+    }, { name: 'test-client-a', version: '1' });
+    await withClient(envFor(home, { PIQRYPT_SESSION_ENV: 'TEST_SESSION_VAR', TEST_SESSION_VAR: 'ext-9' }), async (c) => {
+      const r = await stampNoAgent(c, { n: 2 });
+      assert.equal(mcpOf(r).session_id, 'ext:ext-9');
+      assert.equal(r.json.position, 2, 'the same default agent');
+    }, { name: 'test-client-a', version: '1' });
+
+    // announced text is untrusted: control characters out, length cut
+    const messy = `a\u0007b\u202ec\u0000${'n'.repeat(200)}`;
+    await withClient(envFor(home), async (c) => {
+      const r = await stampNoAgent(c, { n: 3 });
+      assert.equal(r.isError, false, r.text);
+      const meta = mcpOf(r);
+      assert.equal(meta.client.name, `abc${'n'.repeat(125)}`);
+      assert.equal(meta.client.name.length, 128);
+      assert.equal(meta.client.version, 'v'.repeat(64));
+      assert.equal(r.json.agent_id, `default-${('abc' + 'n'.repeat(125)).slice(0, 32)}`);
+    }, { name: messy, version: `\u0001${'v'.repeat(100)}` });
+
+    // a version made of control characters only becomes null
+    const r = runFault(envFor(home), '', 'stamp', { client_name: 'test-client-a', client_version: '\u0001\u0002', payload: { n: 4 }, session_id: 'run:x' });
+    assert.equal(r.json.event.payload._mcp.client.version, null);
+    // a session id the bridge does not accept
+    const bad = runFault(envFor(home), '', 'stamp', { client_name: 'test-client-a', payload: { n: 5 }, session_id: 'Bad Value' });
+    assert.match(bad.json.error, /invalid session_id/);
+  });
+
+// ── 49 ──────────────────────────────────────────────────────────────────────
+test('49. client information absent: unknown-client and a null version; tools/list shape',
+  needsPython, LONG, async () => {
+    const home = newHome();
+    const r = runFault(envFor(home), '', 'stamp', { payload: { n: 1 } }); // no client_name, client_version, session_id
+    assert.ok(!r.json.error, r.json.error);
+    assert.equal(r.json.agent_id, 'default-unknown-client');
+    assert.deepEqual(r.json.event.payload._mcp, { client: { name: 'unknown-client', version: null }, session_id: 'run:none' });
+
+    await withClient(envFor(home), async (c) => {
+      const list = await c.request('tools/list');
+      const stampTool = list.tools.find((t) => t.name === 'piqrypt_stamp_event');
+      assert.deepEqual(stampTool.inputSchema.required, ['payload']);
+      assert.ok('agent_id' in stampTool.inputSchema.properties);
+      assert.match(stampTool.description, /Omit agent_id unless the user names an agent/);
+      assert.match(stampTool.description, /_mcp/);
+      assert.match(stampTool.description, /not authenticated/);
+      assert.match(stampTool.inputSchema.properties.payload.description, /_mcp key is reserved/);
+      assert.deepEqual(list.tools.map((t) => t.name).sort(),
+        ['piqrypt_export_audit', 'piqrypt_search_events', 'piqrypt_stamp_event', 'piqrypt_verify_chain']);
+      for (const t of list.tools.filter((x) => x.name !== 'piqrypt_stamp_event')) {
+        assert.ok(!('default' in (t.inputSchema.properties.agent_id ?? {})));
+      }
+      // an explicit null agent_id is an error as before, not a default agent
+      const nul = await c.tool('piqrypt_stamp_event', { agent_id: null, payload: { n: 1 } });
+      assert.equal(nul.isError, true);
+      assert.match(nul.text, /invalid agent_id/);
+      const empty = await stamp(c, '', { n: 1 });
+      assert.equal(empty.isError, true);
+    });
+  });
 
 // ── real home untouched ─────────────────────────────────────────────────────
 after(() => {

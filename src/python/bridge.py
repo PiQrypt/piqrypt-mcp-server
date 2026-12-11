@@ -753,14 +753,81 @@ def _managed_agents():
     return found
 
 
+# ── client identity and signed metadata ──────────────────────────────────────
+
+UNKNOWN_CLIENT = "unknown-client"
+RESERVED_PAYLOAD_KEY = "_mcp"
+CLIENT_NAME_MAX = 128
+CLIENT_VERSION_MAX = 64
+SLUG_MAX = 32
+SESSION_ID_RE = re.compile(r"(env|ext|run):[a-z0-9_.-]{1,64}")
+
+
+def _clean_text(value, limit):
+    """Text announced by a client process is untrusted: drop control and format characters,
+    trim, and cut it to `limit` characters. Returns "" when nothing is left."""
+    if not isinstance(value, str):
+        return ""
+    kept = "".join(
+        ch for ch in value if unicodedata.category(ch) not in ("Cc", "Cf", "Cs", "Zl", "Zp"))
+    return kept.strip()[:limit].strip()
+
+
+def _client_slug(name):
+    """Lowercase; characters outside [a-z0-9_.-] become "-"; repeated "-" collapse; leading and
+    trailing "-" and "." go; at most 32 characters; "unknown-client" when nothing is left."""
+    text = re.sub(r"[^a-z0-9_.-]", "-", name.lower())
+    text = re.sub(r"-{2,}", "-", text).strip("-.")
+    text = text[:SLUG_MAX].strip("-.")
+    return text or UNKNOWN_CLIENT
+
+
+def _client_info(params):
+    """(name, version-or-None) as they go into the signed metadata."""
+    name = _clean_text(params.get("client_name"), CLIENT_NAME_MAX) or UNKNOWN_CLIENT
+    version = _clean_text(params.get("client_version"), CLIENT_VERSION_MAX) or None
+    return name, version
+
+
+def _session_id(params):
+    value = params.get("session_id")
+    if value is None:
+        return "run:none"
+    if not isinstance(value, str) or not SESSION_ID_RE.fullmatch(value):
+        raise BridgeError("invalid session_id")
+    return value
+
+
+def _add_metadata(payload, client_name, client_version, params):
+    """A copy of the payload with the reserved _mcp key added last."""
+    payload = dict(payload)
+    payload[RESERVED_PAYLOAD_KEY] = {
+        "client": {"name": client_name, "version": client_version},
+        "session_id": _session_id(params),
+    }
+    return payload
+
+
 # ── commands ─────────────────────────────────────────────────────────────────
 
 def cmd_stamp(params):
     e = _engine()
-    label = _validate_agent_id(params.get("agent_id"))
+    client_name, client_version = _client_info(params)
+    if "agent_id" in params:
+        label = _validate_agent_id(params.get("agent_id"))
+    else:
+        # No agent_id: one default agent per client name. Same client, same identity.
+        label = _validate_agent_id("default-" + _client_slug(client_name))
     payload = params.get("payload")
     if not isinstance(payload, dict):
         raise BridgeError("payload must be a JSON object")
+    if RESERVED_PAYLOAD_KEY in payload:
+        raise BridgeError(
+            "the payload key %s is reserved: the server adds it to every event (client name and "
+            "version, session id). Remove it from the payload" % RESERVED_PAYLOAD_KEY)
+    # Declared by the client process: signed, not authenticated. Added before the size check so
+    # that the limit counts it.
+    payload = _add_metadata(payload, client_name, client_version, params)
     if len(json.dumps(payload, ensure_ascii=False).encode("utf-8")) > MAX_PAYLOAD_BYTES:
         raise BridgeError("payload is larger than %d KiB" % (MAX_PAYLOAD_BYTES // 1024))
     supplied = params.get("previous_hash")

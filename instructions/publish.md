@@ -17,7 +17,7 @@ PARAMETERS (edit these)
 - NEVER_STORE: unpublished confidential material, secrets, personal data
 
 RULES
-1. When a text is final and the user says it is going to be published, call `piqrypt_stamp_event` with `agent_id` = AGENT_ID and
+1. When a text is final and the user says it is going to be published, call `piqrypt_stamp_event` with `agent_id` = AGENT_ID (leave `previous_hash` out: several sessions may write to this agent, and the server chains for you) and
    `{"event_type":"publication","where":"<WHERE>","text":"<the exact text, character for character>"}`.
    Public text may go in full: it is public anyway, and the exact characters are what you will want to prove. Drafts that are not final go as `{"event_type":"draft", ...}` only if the user asks for it.
 2. Give the user the position and the first 12 characters of the returned `event_hash`, so they can add it to their post if they wish. Only say it was signed if the tool returned an `event_hash`.

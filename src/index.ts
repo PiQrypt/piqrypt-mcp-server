@@ -37,6 +37,7 @@ import {
 import { runReport } from './report.js';
 import { runProtect } from './protect.js';
 import { runBackupSecret, runRestoreSecret } from './secret.js';
+import { sessionId } from './session.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -55,24 +56,24 @@ const PACKAGE_VERSION: string = JSON.parse(
 const tools: Tool[] = [
   {
     name: 'piqrypt_stamp_event',
-    description: 'Record an agent decision as a signed, hash-chained event. Each event is signed with hybrid Ed25519 + ML-DSA-65 (a FIPS 204 algorithm) and linked to the previous event of the same agent_id; the first event of an agent starts its chain. Keys are generated and kept locally, encrypted at rest: the secret that opens them is kept in this machine\'s OS keystore, or comes from PIQRYPT_KEY_PASSPHRASE when it is set. A new agent is refused when neither is available, unless PIQRYPT_UNSAFE_ALLOW_CLEAR_KEYS=1 stores its keys unencrypted. Returns the event hash, its position in the chain, whether the keys are encrypted at rest (key_protection) and where their secret is kept (key_source: os-keystore, env or none); when the keys are not encrypted, the answer carries a key_warning. The recorded time is this machine\'s clock; the free edition has no third-party timestamp.',
+    description: 'Record an agent decision as a signed, hash-chained event. Each event is signed with hybrid Ed25519 + ML-DSA-65 (a FIPS 204 algorithm) and linked to the previous event of the same agent_id; the first event of an agent starts its chain. Keys are generated and kept locally, encrypted at rest: the secret that opens them is kept in this machine\'s OS keystore, or comes from PIQRYPT_KEY_PASSPHRASE when it is set. A new agent is refused when neither is available, unless PIQRYPT_UNSAFE_ALLOW_CLEAR_KEYS=1 stores its keys unencrypted. Returns the event hash, its position in the chain, whether the keys are encrypted at rest (key_protection) and where their secret is kept (key_source: os-keystore, env or none); when the keys are not encrypted, the answer carries a key_warning. Omit agent_id unless the user names an agent. Every event carries a reserved _mcp key added by the server (client name and version as the client declared them, and a session id): signed, but not authenticated. The recorded time is this machine\'s clock; the free edition has no third-party timestamp.',
     inputSchema: {
       type: 'object',
       properties: {
         agent_id: {
           type: 'string',
-          description: 'Agent identifier, 1 to 64 characters among letters, digits, "_", "." and "-" (e.g., "trading_bot_v1")',
+          description: 'Agent identifier, 1 to 64 characters among letters, digits, "_", "." and "-" (e.g., "trading_bot_v1"). Omit it unless the user names an agent: events are then recorded for a default agent of this client ("default-" followed by the client name). The same agent_id always means the same identity and the same chain.',
         },
         payload: {
           type: 'object',
-          description: 'Event payload containing decision data (JSON object, 256 KiB at most)',
+          description: 'Event payload containing decision data (JSON object, 256 KiB at most, the server\'s _mcp key included). The key _mcp is reserved: the server adds it to every event (client name and version, session id) and a payload that contains it is refused. Those values are declared by the client process: they are signed, not authenticated.',
         },
         previous_hash: {
           type: 'string',
           description: 'Optional hash of the previous event. Must equal the current chain tip, otherwise the call is refused.',
         },
       },
-      required: ['agent_id', 'payload'],
+      required: ['payload'],
     },
   },
   {
@@ -197,10 +198,15 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
 
     switch (name) {
       case 'piqrypt_stamp_event':
+        // Client identity as announced at initialize: untrusted text, cleaned in the bridge.
+        const client = server.getClientVersion();
         result = await callBridge(PYTHON_BRIDGE, 'stamp', {
           agent_id: args.agent_id,
           payload: args.payload,
           previous_hash: args.previous_hash,
+          client_name: client?.name,
+          client_version: client?.version,
+          session_id: sessionId(),
         });
         break;
 

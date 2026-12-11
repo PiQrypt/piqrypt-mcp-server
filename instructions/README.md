@@ -39,6 +39,8 @@ and your assistant starts keeping a verifiable logbook.
 
 - **Sign first, act second** for anything you could not undo, and **stop if signing fails**.
   A log that is silently skipped is worse than none.
+- **Several sessions or clients on one agent:** leave `previous_hash` out. The server chains for
+  you, and refuses a value that is no longer the tip of the chain.
 - **Never invent a hash.** A language model cannot compute one reliably. Hash a file only with a
   tool that really computes it; otherwise store names and descriptions.
 - **Answer from the log, not from memory.** "What did you do?" means search, then verify.

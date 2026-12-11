@@ -9,6 +9,7 @@ the process abruptly with exit status 137 (no cleanup runs, like a kill or a pow
 
 Points:
   ks_set_before / ks_set_after         crash just before / after the keystore stores a secret
+  legacy_events                        stamp like 1.7.0: no _mcp metadata (events of an older agent)
   ks_set_raise_after                   raise just after the keystore stored a secret
   ks_delete_before / ks_delete_after   crash just before / after the keystore deletes an entry
   engine_before                        raise before the engine creates the identity
@@ -66,6 +67,8 @@ for point in points:
         wrap(b, "_ks_set", before=lambda *a, **k: die())
     elif point == "ks_set_after":
         wrap(b, "_ks_set", after=lambda *a, **k: die())
+    elif point == "legacy_events":
+        b._add_metadata = lambda payload, name, version, params: dict(payload)
     elif point == "ks_set_raise_after":
         wrap(b, "_ks_set", after=raise_boom)
     elif point == "ks_delete_before":
