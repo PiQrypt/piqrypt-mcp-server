@@ -1212,6 +1212,38 @@ def cmd_search(params):
     return answer
 
 
+def cmd_agents(params):
+    """Read-only list of the agents created by this server, for the multi-agent report.
+
+    Per agent: label (as stored in its marker, cut to 256 characters), cryptographic id, number of
+    events and time of the last one. No key file is opened and the keystore is not used: only
+    the marker, the public identity and the stored events are read, one agent at a time, each
+    under its own lock. Agents without a readable identity are only counted."""
+    found = []
+    without_identity = 0
+    for label, storage in _managed_agents():
+        agent_dir = _agent_dir(storage)
+        if not _has_identity(agent_dir):
+            without_identity += 1
+            continue
+        try:
+            with _lock(storage):
+                identity = _read_identity(agent_dir)
+                chain = _load_chain(storage, identity["agent_id"])
+        except BridgeError:
+            without_identity += 1
+            continue
+        times = [ev.get("timestamp") for ev in chain
+                 if isinstance(ev.get("timestamp"), (int, float)) and not isinstance(ev.get("timestamp"), bool)]
+        found.append({
+            "agent_id": label[:256],
+            "cryptographic_agent_id": identity["agent_id"],
+            "events": len(chain),
+            "last_timestamp": max(times) if times else None,
+        })
+    return {"agents": found, "without_identity": without_identity}
+
+
 def _write_export_file(storage, archive):
     """Write the archive under ~/.aiss/exports; the name comes from the storage name only."""
     exports = _engine()["agent_registry"].AGENTS_DIR.parent / "exports"
@@ -1589,6 +1621,7 @@ COMMANDS = {
     "backup_secret": cmd_backup_secret,
     "restore_secret": cmd_restore_secret,
     "protect": cmd_protect,
+    "agents": cmd_agents,
     "verify": cmd_verify,
     "search": cmd_search,
     "export": cmd_export,

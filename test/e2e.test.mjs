@@ -19,6 +19,7 @@ import {
 import { homedir, tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import vm from 'node:vm';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const SERVER = join(ROOT, 'dist', 'index.js');
@@ -857,18 +858,27 @@ test('16. --report: escaped, self-contained page with the verdict and the tip ha
   assert.match(files[0], /report-report_agent-\d{8}T\d{6}Z\.html$/);
   const html = readFileSync(files[0], 'utf8');
   assert.ok(!html.startsWith('﻿'), 'no BOM');
-  assert.ok(html.includes('&lt;script&gt;alert(1)&lt;/script&gt;'), 'the payload is escaped');
-  assert.ok(html.includes('&quot;quotes&quot; &amp; ampersand &#39;single&#39;'), 'quotes and ampersand are escaped');
+  // 1.8.0: the payload text lives in the JSON data block, where < > & are written as \\uXXXX
+  // (it was HTML-escaped text before the page had a script); the script shows it as text.
+  const data16 = dataBlock(html);
+  assert.ok(html.includes('\\u003cscript\\u003ealert(1)\\u003c/script\\u003e'), 'the payload is escaped in the data block');
+  assert.ok(data16.rows[0].x.includes('<script>alert(1)</script>'), 'the data holds the exact payload text');
+  assert.ok(data16.rows[1].x.includes('"quotes" & ampersand \'single\' <b>bold</b>'), 'quotes and ampersand survive');
   assert.ok(html.includes('日本語 😀🔐'), 'unicode is kept');
   assert.ok(html.includes(tip), 'the full tip hash is shown');
   assert.ok(html.includes('Chain valid: 3 events checked'));
-  assert.ok(html.includes('truncated, '), 'a 6000 character payload is cut with a visible note');
+  // the note text "truncated, N more characters, see the export" is now written by the page script
+  // (test 66 runs it); the data carries the number of characters that were cut.
+  assert.ok(data16.rows[2].xt > 1900 && data16.rows[2].xt < 2100, 'a 6000 character payload is cut and counted');
   assert.ok(!html.includes('L'.repeat(4100)), 'the long payload is not shown whole');
   assert.ok(html.includes("Content-Security-Policy"));
-  for (const banned of ['<script', 'onerror', 'onload', 'http://', 'https://', '<link', '<img', 'src=']) {
+  // 1.8.0: '<script' is no longer banned (the page has exactly one script, checked in test 65 and
+  // pinned by hash); the other bans stay.
+  for (const banned of ['onerror', 'onload', 'http://', 'https://', '<link', '<img', 'src=']) {
     assert.ok(!html.includes(banned), `the page contains ${banned}`);
   }
-  assert.ok(html.indexOf('milestone') > html.indexOf('decision'), 'oldest event first');
+  // the data rows are stored oldest first (the script shows the newest first)
+  assert.ok(html.indexOf('milestone') > html.indexOf('decision'), 'oldest event first in the data');
   if (process.platform !== 'win32') assert.equal(statSync(files[0]).mode & 0o777, 0o600);
 });
 
@@ -3003,6 +3013,858 @@ test('64. tools/list: refs in the stamp schema, required unchanged', async () =>
     assert.deepEqual(list.tools.map((t) => t.name).sort(),
       ['piqrypt_export_audit', 'piqrypt_search_events', 'piqrypt_stamp_event', 'piqrypt_verify_chain']);
   });
+});
+
+// ── 65 to 80: the enriched report (1.8.0) ───────────────────────────────────
+// The page script is tested without a browser: it runs in node:vm, with string code generation
+// switched off, against a small fake document that records every write and every attribute and
+// fails on any forbidden API. Pages for most tests are built from synthetic rows through the
+// compiled modules (no Python needed); the end-to-end tests use real chains.
+
+function dataBlock(html) {
+  const m = html.match(/<script type="application\/json" id="piqrypt-data">([\s\S]*?)<\/script>/);
+  assert.ok(m, 'the data block is present');
+  return JSON.parse(m[1]);
+}
+function scriptOf(html) {
+  const all = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)];
+  assert.equal(all.length, 1, 'exactly one executable script');
+  return all[0][1];
+}
+function appFallback(html) {
+  const m = html.match(/<div id="app">([\s\S]*?)<\/div>\n<\/main>/);
+  assert.ok(m, 'the fallback is inside the app container');
+  return m[1];
+}
+const sha256b64 = (text) => createHash('sha256').update(text, 'utf8').digest('base64');
+
+const ALLOWED_ATTRS = new Set(['class', 'id', 'role', 'tabindex', 'aria-label', 'href', 'for', 'type', 'value', 'hidden']);
+const ALLOWED_EVENTS = new Set(['click', 'input', 'change']);
+const ALLOWED_TAGS = new Set(['div', 'section', 'h1', 'h2', 'p', 'span', 'strong', 'dl', 'dt', 'dd', 'ul', 'ol',
+  'li', 'pre', 'code', 'a', 'table', 'thead', 'tbody', 'tr', 'th', 'td', 'input', 'select', 'option', 'button', 'label']);
+
+/** Runs the page script against a recording fake document. Returns what it wrote. */
+function runPage(html, { hash, json } = {}) {
+  const jsonText = json ?? html.match(/<script type="application\/json" id="piqrypt-data">([\s\S]*?)<\/script>/)[1];
+  const log = { forbidden: [], attrs: [], tags: [], texts: [], clears: 0 };
+  class FakeNode {
+    constructor(tag) {
+      this.tag = tag; this.children = []; this.attrs = new Map(); this.listeners = new Map();
+      this.value = ''; this.disabled = false;
+    }
+    appendChild(child) { this.children.push(child); return child; }
+    setAttribute(name, value) {
+      if (!ALLOWED_ATTRS.has(name)) log.forbidden.push(`attribute ${name}`);
+      log.attrs.push([name, String(value), this.tag]);
+      this.attrs.set(name, String(value));
+    }
+    removeAttribute(name) { this.attrs.delete(name); }
+    addEventListener(type, fn) {
+      if (!ALLOWED_EVENTS.has(type)) log.forbidden.push(`event ${type}`);
+      if (!this.listeners.has(type)) this.listeners.set(type, []);
+      this.listeners.get(type).push(fn);
+    }
+    focus() {}
+    set innerHTML(v) { log.forbidden.push('innerHTML'); }
+    set outerHTML(v) { log.forbidden.push('outerHTML'); }
+    set textContent(v) { log.clears += 1; this.children = v === '' ? [] : [{ text: String(v) }]; }
+    insertAdjacentHTML() { log.forbidden.push('insertAdjacentHTML'); }
+  }
+  const root = new FakeNode('div');
+  const document = {
+    createElement(tag) { log.tags.push(tag); return new FakeNode(tag); },
+    createTextNode(text) { const n = { text: String(text) }; log.texts.push(n.text); return n; },
+    getElementById(id) {
+      if (id === 'app') return root;
+      if (id === 'piqrypt-data') return { textContent: jsonText };
+      return null;
+    },
+    write() { log.forbidden.push('document.write'); },
+    writeln() { log.forbidden.push('document.writeln'); },
+  };
+  const sandbox = { document };
+  if (hash !== undefined) sandbox.location = { hash };
+  const context = vm.createContext(sandbox, { codeGeneration: { strings: false, wasm: false } });
+  vm.runInContext(scriptOf(html), context, { timeout: 30000 });
+  const walk = (node, fn, visibleOnly) => {
+    fn(node);
+    if (visibleOnly && node.attrs.has('hidden')) return;
+    for (const c of node.children) if (c.text === undefined) walk(c, fn, visibleOnly);
+  };
+  const collect = (visibleOnly) => {
+    const out = [];
+    const rec = (node) => {
+      if (visibleOnly && node.attrs.has('hidden')) return;
+      for (const c of node.children) { if (c.text !== undefined) out.push(c.text); else rec(c); }
+    };
+    rec(root);
+    return out;
+  };
+  const nodes = (pred) => { const out = []; walk(root, (n) => { if (pred(n)) out.push(n); }, false); return out; };
+  const run = {
+    root, log, context, nodes,
+    assertClean() {
+      assert.deepEqual(log.forbidden, [], 'the script used a forbidden API, attribute or event');
+      for (const tag of log.tags) assert.ok(ALLOWED_TAGS.has(tag), `tag ${tag}`);
+    },
+    get texts() { return collect(true); },
+    get text() { return collect(true).join('\n'); },
+    get allText() { return collect(false).join('\n'); },
+    get hrefs() { return nodes((n) => n.attrs.has('href')).map((n) => n.attrs.get('href')); },
+    get ids() { return nodes((n) => n.attrs.has('id')).map((n) => n.attrs.get('id')); },
+    get eventIds() { return run.ids.filter((id) => /^e[0-9]+$/.test(id)); },
+    find(id) { const f = nodes((n) => n.attrs.get('id') === id); assert.equal(f.length, 1, `control ${id}`); return f[0]; },
+    button(label) {
+      const f = nodes((n) => n.tag === 'button' && n.children.some((c) => c.text !== undefined && c.text.startsWith(label)));
+      assert.ok(f.length >= 1, `button ${label}`);
+      return f[0];
+    },
+    fire(node, type) {
+      assert.ok(!node.disabled || type !== 'click', 'a disabled button was clicked');
+      for (const fn of node.listeners.get(type) ?? []) fn({ target: node });
+    },
+    set(id, value, type = 'change') { const n = run.find(id); n.value = value; run.fire(n, type); },
+    click(label) { run.fire(run.button(label), 'click'); },
+  };
+  run.assertClean();
+  return run;
+}
+
+const HASH = (n) => n.toString(16).padStart(128, '0');
+const item = (position, over = {}) => ({
+  agent_id: 'x', position, timestamp: 1700000000 + position, event_type: 'step', event_hash: HASH(position),
+  payload: { n: position }, ...over,
+});
+const distUrl = (name) => pathToFileURL(join(ROOT, 'dist', name)).href;
+async function reportModules() {
+  return {
+    html: await import(distUrl('report-html.js')),
+    data: await import(distUrl('report-data.js')),
+    page: await import(distUrl('report-page.js')),
+  };
+}
+async function synthPage(items, opts = {}) {
+  const { html, data } = await reportModules();
+  const rows = items.map((i) => data.shapeRow(i)).filter(Boolean);
+  const read = {
+    rows, total: opts.total ?? (rows.length ? rows[rows.length - 1].p : 0), consumed: rows.length,
+    changed: opts.changed ?? false, gaps: opts.gaps ?? [], gapsMore: false, capped: opts.capped ?? false,
+    anomaly: false, bytes: 0,
+  };
+  const verdict = opts.verdict ?? { state: 'valid', checked: rows.length, position: null, reason: '' };
+  return html.buildAgentPage({
+    label: opts.label ?? 'synth', cryptoId: 'c'.repeat(64), algorithm: 'AISS-2.1', verdict, read,
+    mode: opts.mode ?? 'single', generatedAt: new Date(1700001000000), version: '9.9.9',
+    pages: opts.pages ?? {}, own: opts.own ?? null,
+  });
+}
+const LS = String.fromCharCode(0x2028);
+const PS = String.fromCharCode(0x2029);
+const RLO = String.fromCharCode(0x202e);
+const EVIL = `</script><img src=x onerror=alert(1)>"'&${LS}${PS}${RLO}end`;
+
+test('65. report page: exact CSP, hashes recomputed from the file, one script, no forbidden construct', async () => {
+  const html = await synthPage([item(1), item(2)]);
+  const second = await synthPage([item(1), item(2), item(3)], { label: 'other' });
+  assert.ok(!html.startsWith('\ufeff'), 'no BOM');
+  const style = html.match(/<style>([\s\S]*?)<\/style>/)[1];
+  const script = scriptOf(html);
+  const csp = `default-src 'none'; script-src 'sha256-${sha256b64(script)}'; style-src 'sha256-${sha256b64(style)}'; ` +
+    `base-uri 'none'; form-action 'none'`;
+  assert.ok(html.includes(`<head>\n<meta http-equiv="Content-Security-Policy" content="${csp}">`),
+    'the policy is the first element of head and has the exact value');
+  assert.equal([...html.matchAll(/<script/g)].length, 2, 'one data block and one script');
+  assert.equal([...html.matchAll(/<\/script>/g)].length, 2);
+  assert.equal([...html.matchAll(/<script type="application\/json"/g)].length, 1);
+  assert.equal(scriptOf(second), script, 'the script is the same bytes on every run');
+  const { page } = await reportModules();
+  assert.equal(script, page.PAGE_SCRIPT);
+  for (const bad of [/\son[a-z]+\s*=/i, /javascript:/i, /https?:/i, /\sstyle\s*=/i, /\ssrc\s*=/i, /<link/i, /<img/i,
+    /<iframe/i, /<object/i, /<embed/i, /<form/i, /<base/i, /<meta http-equiv="refresh"/i]) {
+    assert.ok(!bad.test(html), `the page matches ${bad}`);
+  }
+  for (const bad of [/\beval\b/, /\bFunction\b/, /innerHTML/, /outerHTML/, /insertAdjacentHTML/, /document\.write/,
+    /XMLHttpRequest/, /\bfetch\b/, /WebSocket/, /sendBeacon/, /setTimeout/, /setInterval/, /\bimport\s*\(/,
+    /RegExp/, /localStorage/, /sessionStorage/, /document\.cookie/, /location\.(href|assign|replace|search|reload|pathname|origin)/,
+    /\blocation\s*=(?!=)/, /history/, /\bwindow\b/, /\bstyle\b/, /\.src\b/, /innerText/, /\.on[a-z]+\s*=/]) {
+    assert.ok(!bad.test(script), `the script matches ${bad}`);
+  }
+  assert.equal([...script.matchAll(/'href'/g)].length, 1, 'href is set in exactly one place');
+  assert.equal([...script.matchAll(/setAttribute\(/g)].length, 3, 'attribute writes: the helper, the link function and the fixed hidden flag');
+  assert.equal([...script.matchAll(/setAttribute\('hidden', ''\)/g)].length, 1);
+  assert.ok(!/setAttribute\('style'/.test(script));
+  assert.equal([...script.matchAll(/location\.hash/g)].length, 2, 'the only part of the address that is read is the fragment');
+  assert.ok(!/<noscript/.test(html), 'the fallback lives in the page container');
+});
+
+test('66. report page: hostile values render as inert text', async () => {
+  const items = [item(1, {
+    event_type: EVIL,
+    payload: { k: EVIL, long: 'x'.repeat(100000), [EVIL]: 1,
+      _mcp: { client: { name: EVIL, version: EVIL }, session_id: EVIL,
+        refs: [{ agent_id: EVIL, label: EVIL, event_hash: HASH(7), position: 3 }] } },
+  })];
+  const html = await synthPage(items, { label: `lbl-${EVIL}` });
+  assert.ok(!html.includes(LS) && !html.includes(PS) && !html.includes(RLO), 'no raw separator or bidi control');
+  assert.equal([...html.matchAll(/<\/script>/g)].length, 2, 'the payload cannot close the script');
+  assert.ok(!html.includes('onerror=alert(1)>'), 'no raw tag text outside escapes');
+  const run = runPage(html);
+  assert.deepEqual(run.hrefs, []);
+  assert.ok(run.log.tags.every((t) => !['img', 'script', 'iframe', 'a', 'form'].includes(t)), 'only plain tags were created');
+  assert.ok(run.text.includes('</script><img src=x onerror=alert(1)>'), 'the text is shown as text');
+  assert.ok(run.text.includes('\\u{202E}') && run.text.includes('\\u{2028}') && run.text.includes('\\u{2029}'),
+    'control and format characters are made visible');
+  for (const t of run.log.texts) assert.ok(!/[\u2028\u2029\u202e]/.test(t), 'no raw separator reaches a text node');
+  assert.ok(run.text.includes('truncated, '), 'the long payload is cut with a note');
+  assert.ok(!run.log.texts.some((t) => t.length > 4300), 'no text node is longer than the display limit plus markup');
+  for (const [name] of run.log.attrs) assert.ok(ALLOWED_ATTRS.has(name));
+  // the fallback escapes the label too
+  const fallback = appFallback(html);
+  assert.ok(!fallback.includes('<img') && fallback.includes('&lt;/script&gt;'));
+});
+
+test('67. report page: names such as __proto__ are only text, counts use Map, nothing is polluted', async () => {
+  const names = ['__proto__', 'constructor', 'toString', 'hasOwnProperty', 'valueOf'];
+  const items = names.map((name, i) => item(i + 1, {
+    event_type: name,
+    payload: { _mcp: { client: { name, version: name }, session_id: name,
+      refs: [{ agent_id: 'id', label: name, event_hash: HASH(1), position: 1 }] } },
+  }));
+  const pages = Object.fromEntries([['__proto__', 'report-proto.html'], ['constructor', 'report-ctor.html']]);
+  const html = await synthPage(items, { label: '__proto__', mode: 'all', pages, own: 'report-own.html' });
+  const run = runPage(html);
+  for (const name of names) assert.ok(run.text.includes(`${name}: 1`), `${name} is counted as text`);
+  assert.equal(vm.runInContext('Object.prototype.polluted === undefined && ({}).polluted === undefined', run.context), true);
+  assert.deepEqual(Object.keys(vm.runInContext('({})', run.context)), []);
+  assert.deepEqual([...run.hrefs].sort(), ['report-ctor.html#e1', 'report-proto.html#e1'],
+    'only labels that have a page of this run become links');
+  const { page } = await reportModules();
+  assert.ok(!/new RegExp|RegExp\(/.test(page.PAGE_SCRIPT), 'no regular expression is built from data');
+});
+
+test('68. report page: links only from the closed file-name map, with the strict fragment', async () => {
+  const pages = {
+    a: 'report-ok.html', b: 'javascript:alert(1)', c: 'http://evil.example/x.html', d: '../report-x.html',
+    e: 'report-x.html#e1', f: 'report-x.html\n', g: 'REPORT-x.html', h: 'report-.html', i: 'report-a b.html',
+  };
+  const labels = Object.keys(pages);
+  const bad = [1.5, '5', -1, 0, 1e12, null];
+  const refs = labels.map((label) => ({ agent_id: 'id', label, event_hash: HASH(1), position: 1 }));
+  for (const position of bad) refs.push({ agent_id: 'id', label: 'a', event_hash: HASH(1), position });
+  refs.push({ agent_id: 'id', label: 'a', event_hash: 'not-a-hash', position: 2 });
+  const html = await synthPage([item(1, { payload: { _mcp: { refs } } })], { mode: 'all', pages, own: 'report-own.html' });
+  const run = runPage(html);
+  assert.deepEqual(run.hrefs, ['report-ok.html#e1'], 'one link: the only valid file name and a numeric position');
+  assert.ok(run.hrefs.every((h) => /^report-[A-Za-z0-9_-]+\.html(#e[0-9]{1,9})?$/.test(h)));
+  assert.ok(run.ids.every((id) => /^(e[0-9]{1,9}|f-[a-z]+)$/.test(id)));
+  // a single report has no map: no link at all
+  const single = runPage(await synthPage([item(1, { payload: { _mcp: { refs } } })]));
+  assert.deepEqual(single.hrefs, []);
+});
+
+test('69. report page: empty chain, one event, many events, gaps, changed chain, invalid chain', async () => {
+  // empty chain: a statement, not a failure
+  const empty = await synthPage([], { verdict: { state: 'empty', checked: 0, position: null, reason: 'no events' } });
+  const e = runPage(empty);
+  assert.ok(e.text.includes('No events yet') && !/INVALID/.test(e.text));
+  assert.ok(appFallback(empty).includes('No events yet'));
+  assert.ok(!e.text.includes('Latest event hash'), 'no empty tip box without events');
+  assert.ok(!e.text.includes('has an identity'));
+  // one event
+  const one = runPage(await synthPage([item(1)]));
+  assert.ok(one.text.includes('hash of the previous event: none, this is the first event'));
+  assert.ok(!one.text.includes('previous_hash'));
+  // more than 1000 events: 50 cards, newest first
+  const many = runPage(await synthPage(Array.from({ length: 1200 }, (_, i) => item(i + 1))));
+  assert.equal(many.eventIds.length, 50);
+  assert.equal(many.eventIds[0], 'e1200');
+  assert.equal(many.eventIds[49], 'e1151');
+  // gaps and the loaded range
+  const gapped = runPage(await synthPage([item(3), item(4), item(6)], { total: 6, gaps: [5] }));
+  assert.ok(gapped.text.includes('event at position 5 not loaded (larger than the answer limit): ' +
+    'read it with the export tool'));
+  assert.ok(gapped.text.includes(`hash of the previous event (position 3): ${HASH(3)}`));
+  assert.ok(gapped.text.includes('hash of the previous event (position 2): outside the loaded range'));
+  assert.ok(gapped.text.includes('hash of the previous event (position 5): outside the loaded range'));
+  // the chain changed while reading
+  const changed = runPage(await synthPage([item(1), item(2)], { total: 7, changed: true,
+    verdict: { state: 'valid', checked: 5, position: null, reason: '' } }));
+  assert.ok(changed.text.includes('The chain changed while the report was being read: verified 5 events at ' +
+    'generation; the chain holds 7 events.'));
+  // (the "Showing the latest" sentence appears only when the read stopped at its limit: test 81)
+  // an invalid chain
+  const bad = runPage(await synthPage([item(1), item(2)],
+    { verdict: { state: 'invalid', checked: 2, position: 2, reason: EVIL } }));
+  assert.ok(bad.text.includes('Chain INVALID: first failure at position 2: </script>'));
+  assert.ok(bad.log.attrs.some((a) => a[0] === 'role' && a[1] === 'alert'));
+  // the page states what the client fields are and that nothing is re-verified
+  const ok = runPage(await synthPage([item(1, { payload: { _mcp: { client: { name: 'c1', version: '2' }, session_id: 's1' } } })]));
+  assert.ok(ok.text.includes('declared by the client process') && ok.text.includes('not authenticated'));
+  assert.ok(ok.text.includes('does not check the signatures again'));
+});
+
+test('70. report page: the no-script fallback holds the verdict, the facts and the tip hash', async () => {
+  const html = await synthPage([item(1), item(2)], { label: 'a<b>&"x' });
+  const fallback = appFallback(html);
+  assert.ok(fallback.includes('a&lt;b&gt;&amp;&quot;x'));
+  assert.ok(!fallback.includes('<b>'));
+  assert.ok(fallback.includes('Chain valid: 2 events checked'));
+  assert.ok(fallback.includes(HASH(2)), 'the tip hash');
+  assert.ok(fallback.includes('c'.repeat(64)), 'the cryptographic id');
+  assert.ok(fallback.includes('Verified when this page was generated'));
+});
+
+test('71. report index: links only to pages of the run, skipped names, timeline limit and order', async () => {
+  const { html, data } = await reportModules();
+  const mk = (label, file, start, state = 'valid') => ({
+    label, file, events: 300, last: 1700000000 + start + 299, state, checked: 300,
+    rows: Array.from({ length: 300 }, (_, i) => data.shapeRow(item(i + 1, {
+      timestamp: 1700000000 + start + i,
+      payload: { _mcp: { client: { name: 'c', version: '1' }, session_id: 's',
+        refs: [{ agent_id: 'id', label: 'one', event_hash: HASH(1), position: i + 1 }] } },
+    }))),
+  });
+  const agents = [mk('one', 'report-one-1.html', 0), mk('two', 'report-two-1.html', 5),
+    mk('three', 'report-three-1.html', 9), mk('four', null, 0, 'none')];
+  const page = html.buildIndexPage({
+    generatedAt: new Date(1700001000000), version: '9.9.9', agents,
+    skipped: [html.visible(`bad ${RLO}x`)], withoutIdentity: 2, notes: ['a note'],
+    pages: { one: 'report-one-1.html', two: 'report-two-1.html', three: 'report-three-1.html' },
+  });
+  assert.ok(!page.includes(LS) && !page.includes(RLO));
+  const d = dataBlock(page);
+  assert.equal(d.timeline.length, 500);
+  for (let i = 1; i < d.timeline.length; i++) assert.ok(d.timeline[i - 1].t >= d.timeline[i].t, 'newest first');
+  const run = runPage(page);
+  assert.ok(run.text.includes('skipped: invalid name'));
+  assert.ok(run.text.includes('\\u{202E}'));
+  assert.ok(run.text.includes('2 agent folders have no readable identity'));
+  assert.ok(run.text.includes('not read'));
+  const allowed = new Set(['report-one-1.html', 'report-two-1.html', 'report-three-1.html']);
+  for (const h of run.hrefs) assert.ok(allowed.has(h.split('#')[0]), h);
+  assert.ok(run.hrefs.some((h) => h.startsWith('report-one-1.html#e')), 'references link to pages of the run');
+  const fallback = appFallback(page);
+  assert.ok(fallback.includes('href="report-one-1.html"'));
+});
+
+test('72. report reader: paging, cap on events, gaps from positions, changed chain, byte cap', async () => {
+  const { data } = await reportModules();
+  const make = (total, { omit = [], noteText = 'nothing here', changeAfter = null } = {}) => {
+    const calls = [];
+    const call = async (command, params) => {
+      calls.push({ command, params });
+      assert.equal(command, 'search');
+      assert.equal(params.full, false);
+      assert.equal(typeof params.to_timestamp, 'number');
+      let t = total;
+      if (changeAfter !== null && calls.length > changeAfter) t = total + 1;
+      const events = [];
+      let consumed = 0;
+      for (let p = t - params.offset; p >= 1 && consumed < params.limit; p--) {
+        consumed++;
+        if (!omit.includes(p)) events.push(item(p));
+      }
+      const next = params.offset + consumed < t ? params.offset + consumed : null;
+      return { events, count: events.length, total_matches: t, truncated: omit.length > 0, next_offset: next,
+        ...(omit.length ? { note: noteText } : {}) };
+    };
+    return { call, calls };
+  };
+  const opts = { maxEvents: 5000, byteCap: 8 * 1024 * 1024, nowSeconds: 1700000000 };
+  // 2500 events: three pages, oldest first, nothing missing
+  const a = make(2500);
+  const full = await data.readChain(a.call, 'x', opts);
+  assert.equal(a.calls.length, 3);
+  assert.deepEqual(a.calls.map((c) => c.params.offset), [0, 1000, 2000]);
+  assert.equal(full.rows.length, 2500);
+  assert.equal(full.rows[0].p, 1);
+  assert.equal(full.rows[2499].p, 2500);
+  assert.deepEqual(full.gaps, []);
+  assert.equal(full.total, 2500);
+  assert.equal(full.changed, false);
+  // a limit on the number of events: the latest ones
+  const b = make(2500);
+  const limited = await data.readChain(b.call, 'x', { ...opts, maxEvents: 1000 });
+  assert.equal(b.calls.length, 1);
+  assert.equal(limited.rows.length, 1000);
+  assert.equal(limited.rows[0].p, 1501);
+  assert.equal(limited.total, 2500);
+  // positions the bridge left out are found from the positions, not from the note
+  const c = make(1500, { omit: [1200, 400], noteText: 'unrelated words, position 7' });
+  const holes = await data.readChain(c.call, 'x', opts);
+  assert.deepEqual(holes.gaps, [400, 1200]);
+  assert.equal(holes.rows.length, 1498);
+  // the chain grows between two pages
+  const d = make(2500, { changeAfter: 1 });
+  const grown = await data.readChain(d.call, 'x', opts);
+  assert.equal(grown.changed, true);
+  assert.deepEqual(grown.gaps, []);
+  // the byte cap keeps the newest rows
+  const e = make(100);
+  const fat = async (command, params) => {
+    const answer = await e.call(command, params);
+    for (const ev of answer.events) ev.payload = { blob: 'z'.repeat(3000) };
+    return answer;
+  };
+  const capped = await data.readChain(fat, 'x', { ...opts, byteCap: 100 * 1024 });
+  assert.equal(capped.capped, true);
+  assert.ok(capped.bytes <= 100 * 1024 && capped.rows.length > 10 && capped.rows.length < 100);
+  assert.equal(capped.rows[capped.rows.length - 1].p, 100);
+  // a paging answer that does not move forward stops the read
+  const stuck = async () => ({ events: [item(3)], total_matches: 3, truncated: true, next_offset: 0 });
+  const anomaly = await data.readChain(stuck, 'x', opts);
+  assert.equal(anomaly.anomaly, true);
+});
+
+test('73. report rows: defensive shaping, cut on code points, at most 8 references', async () => {
+  const { data } = await reportModules();
+  const emoji = String.fromCodePoint(0x1f600);
+  const cut = data.cutCodePoints('a'.repeat(3999) + emoji + emoji, 4000);
+  assert.equal(cut.removed, 1);
+  assert.equal(cut.text.length, 3999 + 2, 'the pair is kept whole');
+  assert.ok(!/[\ud800-\udbff]$/.test(cut.text));
+  assert.equal(data.cutCodePoints('abc', 4000).removed, 0);
+  const refs = Array.from({ length: 12 }, (_, i) => ({ agent_id: 'id', label: 'l', event_hash: HASH(i + 1), position: i + 1 }));
+  const row = data.shapeRow(item(1, { payload: { keep: 1, _mcp: { client: { name: 'c', version: '1' }, session_id: 's', refs } } }));
+  assert.equal(row.r.length, 8);
+  assert.equal(row.rm, 4);
+  assert.equal(row.c, 'c');
+  assert.ok(!row.x.includes('_mcp') && row.x.includes('"keep"'));
+  // wrong shapes are ignored, not trusted
+  const odd = data.shapeRow(item(2, { payload: { _mcp: { client: 'x', session_id: 7, refs: 'no' } } }));
+  assert.equal(odd.c, undefined);
+  assert.equal(odd.s, undefined);
+  assert.deepEqual(odd.r, []);
+  const odd2 = data.shapeRow(item(3, { payload: { _mcp: { client: { name: 5, version: [] },
+    refs: [null, 1, 'x', { label: 3 }, { label: 'a', agent_id: 'b', event_hash: 'zz', position: 1 }] } } }));
+  assert.equal(odd2.c, undefined);
+  assert.deepEqual(odd2.r, []);
+  for (const payload of [null, 'text', 5, [1, 2], true]) assert.ok(data.shapeRow(item(4, { payload })));
+  assert.equal(data.shapeRow(item(0)), null);
+  assert.equal(data.shapeRow(item(1.5)), null);
+  assert.equal(data.shapeRow(null), null);
+  // the verdict: the bridge counts from 0, the page from 1; an empty chain is not a failure
+  assert.deepEqual(data.readVerdict({ valid: false, events_checked: 0, reason: 'no events: an empty list proves nothing' }),
+    { state: 'empty', checked: 0, position: null, reason: 'no events' });
+  const bad = data.readVerdict({ valid: false, events_checked: 4, first_failure: { index: 1, reason: 'bad' } });
+  assert.equal(bad.state, 'invalid');
+  assert.equal(bad.position, 2);
+});
+
+test('74. --report: real chain with hostile client fields and a reference, page runs clean', needsPython, LONG, async () => {
+  const home = newHome();
+  const env = envFor(home);
+  let target = '';
+  await withClient(env, async (c) => {
+    target = (await stamp(c, 'target-agent', { n: 1 })).json.event_hash;
+  }, { name: 'test-client-a', version: '1' });
+  await withClient(env, async (c) => {
+    const r = await stamp(c, 'hostile-agent', { event_type: EVIL, text: EVIL, long: 'y'.repeat(9000) },
+      { refs: [{ agent_id: 'target-agent', event_hash: target }] });
+    assert.equal(r.isError, false, r.text);
+    assert.equal((await stamp(c, 'hostile-agent', { n: 2 })).isError, false);
+  }, { name: `</script><b>${RLO}x`, version: '1<2' });
+  const run = runReportCli(home, 'hostile-agent', '--no-open');
+  assert.equal(run.status, 0, run.stderr);
+  const html = readFileSync(reportFiles(home)[0], 'utf8');
+  assert.ok(!html.includes(RLO) && !html.includes(LS));
+  assert.equal([...html.matchAll(/<\/script>/g)].length, 2);
+  const page = runPage(html);
+  assert.ok(page.text.includes('Chain valid: 2 events checked'));
+  assert.ok(page.text.includes('declared by the client process: </script><b>\\u{202E}x 1<2'));
+  assert.ok(page.text.includes('target-agent #1'), 'the reference is shown');
+  assert.deepEqual(page.hrefs, [], 'a single report links to no other page');
+  assert.ok(page.text.includes('truncated, '));
+  const d = dataBlock(html);
+  assert.equal(d.rows.length, 2);
+  assert.ok(!JSON.stringify(d).includes('signature'), 'no signature is embedded');
+});
+
+test('75. --report: an agent whose chain has no events says "No events yet"', needsPython, LONG, async () => {
+  const home = newHome();
+  await withClient(envFor(home), async (c) => {
+    assert.equal((await stamp(c, 'hollow', { n: 1 })).isError, false);
+  });
+  storeEditor(home, 'hollow').remove(0);
+  const run = runReportCli(home, 'hollow', '--no-open');
+  assert.equal(run.status, 0, run.stderr);
+  const html = readFileSync(reportFiles(home)[0], 'utf8');
+  assert.equal(dataBlock(html).verdict.state, 'empty');
+  const page = runPage(html);
+  assert.ok(page.text.includes('No events yet') && !/INVALID/.test(page.text));
+});
+
+test('76. --report --all: index, one page per agent, real names, links, one stdout line', needsPython, LONG, async () => {
+  const home = newHome();
+  const env = envFor(home);
+  let target = '';
+  await withClient(env, async (c) => {
+    for (const name of ['a.b', 'a_b', 'index']) assert.equal((await stamp(c, name, { n: 1 })).isError, false);
+    target = (await stamp(c, 'a.b', { n: 2 })).json.event_hash;
+  }, { name: 'test-client-a', version: '1' });
+  await new Promise((r) => setTimeout(r, 1100));
+  await withClient(env, async (c) => {
+    const r = await stamp(c, 'zeta', { n: 1 }, { refs: [{ agent_id: 'a.b', event_hash: target }] });
+    assert.equal(r.isError, false, r.text);
+  }, { name: 'test-client-b', version: '1' });
+  const run = spawnSync(process.execPath, [SERVER, '--report', '--all', '--no-open'],
+    { env, encoding: 'utf8', timeout: 300000 });
+  assert.equal(run.status, 0, run.stderr);
+  const lines = run.stdout.split(/\r?\n/).filter(Boolean);
+  assert.equal(lines.length, 1, run.stdout);
+  assert.match(lines[0], /report-index-\d{8}T\d{6}Z\.html$/);
+  for (const line of run.stderr.split(/\r?\n/).filter(Boolean)) {
+    assert.match(line, /^\[\d+\/\d+\] [A-Za-z0-9_.-]+$/, 'progress lines carry only safe labels');
+  }
+  const files = reportFiles(home).map((f) => f.slice(f.lastIndexOf(process.platform === 'win32' ? '\\' : '/') + 1));
+  assert.equal(files.length, 5, files.join(', '));
+  for (const f of files) assert.match(f, /^report-[A-Za-z0-9_-]+\.html$/);
+  assert.equal(new Set(files).size, 5);
+  const indexHtml = readFileSync(lines[0], 'utf8');
+  const index = runPage(indexHtml);
+  assert.equal(new Set(index.hrefs.map((h) => h.split('#')[0])).size, 4, 'four agent pages are linked');
+  for (const h of index.hrefs) assert.ok(files.includes(h.split('#')[0]), h);
+  // zeta is the most recent
+  const first = dataBlock(indexHtml).agents[0];
+  assert.equal(first.label, 'zeta');
+  // a.b and a_b collapse to the same safe name: two different files, each page links to its own name
+  const ab = dataBlock(indexHtml).agents.filter((a) => a.label === 'a.b' || a.label === 'a_b');
+  assert.equal(ab.length, 2);
+  assert.notEqual(ab[0].file, ab[1].file);
+  // the reference of zeta links to the real page of a.b
+  const zetaPage = readFileSync(join(home, '.aiss', 'reports', dataBlock(indexHtml).agents.find((a) => a.label === 'zeta').file), 'utf8');
+  const z = runPage(zetaPage);
+  const aFile = dataBlock(indexHtml).agents.find((a) => a.label === 'a.b').file;
+  assert.deepEqual(z.hrefs, [`${aFile}#e2`]);
+  assert.ok(runPage(readFileSync(join(home, '.aiss', 'reports', aFile), 'utf8')).text.includes('Chain valid: 2 events checked'));
+  // the page of an agent called "index" does not take the index name
+  const idx = dataBlock(indexHtml).agents.find((a) => a.label === 'index').file;
+  assert.notEqual(idx, lines[0].slice(lines[0].lastIndexOf(process.platform === 'win32' ? '\\' : '/') + 1));
+  assert.ok(zetaPage.includes('In --all mode each page holds the latest 1000 events') === false, 'no cap note when nothing is cut');
+});
+
+test('77. --report --all: interface rules and errors', needsPython, LONG, async () => {
+  const home = newHome();
+  const cli = (...args) => spawnSync(process.execPath, [SERVER, ...args], { env: envFor(home), encoding: 'utf8', timeout: 120000 });
+  // an empty store
+  const none = cli('--report', '--all', '--no-open');
+  assert.equal(none.status, 1);
+  assert.equal(none.stdout.trim(), '');
+  assert.match(none.stderr, /No agents found in this store\./);
+  assert.deepEqual(reportFiles(home), []);
+  await withClient(envFor(home), async (c) => {
+    assert.equal((await stamp(c, 'solo', { n: 1 })).isError, false);
+  });
+  // --all with an agent id is an error; nothing is written
+  for (const args of [['--report', '--all', 'solo', '--no-open'], ['--report', 'solo', '--all', '--no-open']]) {
+    const run = cli(...args);
+    assert.equal(run.status, 1);
+    assert.equal(run.stdout.trim(), '');
+  }
+  // --report alone keeps today's usage error
+  const alone = cli('--report');
+  assert.equal(alone.status, 1);
+  assert.match(alone.stderr, /Usage: piqrypt-mcp-server --report <agent_id> \[--no-open\]/);
+  assert.deepEqual(reportFiles(home), []);
+  // --no-open in any position
+  const before = cli('--report', '--no-open', '--all');
+  assert.equal(before.status, 0, before.stderr);
+  assert.equal(before.stdout.split(/\r?\n/).filter(Boolean).length, 1);
+  const source = readFileSync(join(ROOT, 'src', 'report.ts'), 'utf8');
+  assert.equal([...source.matchAll(/openFile\(/g)].length, 2, 'the opener is defined once and called once');
+});
+
+test('78. bridge "agents": labels, cryptographic ids, counts, last time; no key or keystore access', needsPython, LONG, async () => {
+  const home = newHome();
+  const env = fakeEnv(home);
+  await withClient(env, async (c) => {
+    assert.equal((await stamp(c, 'first', { n: 1 })).isError, false);
+    assert.equal((await stamp(c, 'first', { n: 2 })).isError, false);
+    assert.equal((await stamp(c, 'second', { n: 1 })).isError, false);
+  });
+  const before = JSON.stringify(readStore(home));
+  const r = runFault(env, '', 'agents', {});
+  assert.ok(r.json && !r.json.error, r.stdout + r.stderr);
+  const byLabel = Object.fromEntries(r.json.agents.map((a) => [a.agent_id, a]));
+  assert.deepEqual(Object.keys(byLabel).sort(), ['first', 'second']);
+  assert.equal(byLabel.first.events, 2);
+  assert.equal(byLabel.second.events, 1);
+  assert.match(byLabel.first.cryptographic_agent_id, /^[A-Za-z0-9_-]{10,}$/);
+  assert.equal(typeof byLabel.first.last_timestamp, 'number');
+  assert.equal(r.json.without_identity, 0);
+  assert.equal(JSON.stringify(readStore(home)), before, 'the keystore was not touched');
+  assert.ok(!/secret|passphrase|private/i.test(JSON.stringify(r.json)));
+});
+
+test('79. --report --all: a marker label outside the safe set gets no page and is listed as skipped', needsPython, LONG, async () => {
+  const home = newHome();
+  const env = envFor(home);
+  await withClient(env, async (c) => {
+    assert.equal((await stamp(c, 'fine', { n: 1 })).isError, false);
+    assert.equal((await stamp(c, 'weird', { n: 1 })).isError, false);
+  });
+  writeMarker(home, 'weird', { ...readMarker(home, 'weird'), agent_id: `bad name ${RLO}<b>` });
+  const run = spawnSync(process.execPath, [SERVER, '--report', '--all', '--no-open'],
+    { env, encoding: 'utf8', timeout: 300000 });
+  assert.equal(run.status, 0, run.stderr);
+  assert.equal(reportFiles(home).length, 2, 'the index and one agent page');
+  const html = readFileSync(run.stdout.trim(), 'utf8');
+  const d = dataBlock(html);
+  assert.equal(d.skipped.length, 1);
+  assert.ok(d.skipped[0].includes('\\u{202E}') && !d.skipped[0].includes(RLO));
+  const page = runPage(html);
+  assert.ok(page.text.includes('skipped: invalid name'));
+  assert.deepEqual(d.agents.map((a) => a.label), ['fine']);
+});
+
+// ── 80 to 87: report fixes and the interface (1.8.0, step 3) ─────────────────
+
+const metaOf = (client, session, extra = {}) => ({ _mcp: { client: { name: client, version: '1' }, session_id: session, ...extra } });
+const dayOf = (seconds) => new Date(seconds * 1000).toISOString().slice(0, 10);
+/** 120 events, one per day, with alternating types, three clients and two sessions. */
+const manyItems = (n = 120) => Array.from({ length: n }, (_, i) => {
+  const p = i + 1;
+  return item(p, {
+    timestamp: 1700000000 + p * 86400,
+    event_type: p % 2 ? 'odd' : 'even',
+    payload: { note: p % 10 === 0 ? 'Needle here' : 'plain', ...metaOf(p % 3 === 0 ? 'cl-a' : 'cl-b', p <= 60 ? 's-one' : 's-two') },
+  });
+});
+
+test('80. --report --all: an agent that cannot be read leaves no empty file and no link', needsPython, LONG, async () => {
+  const home = newHome();
+  const env = envFor(home);
+  await withClient(env, async (c) => {
+    assert.equal((await stamp(c, 'real-one', { n: 1 })).isError, false);
+    assert.equal((await stamp(c, 'ghost-src', { n: 1 })).isError, false);
+  });
+  // the marker names an agent that has no folder of its own: it cannot be verified
+  writeMarker(home, 'ghost-src', { ...readMarker(home, 'ghost-src'), agent_id: 'ghost' });
+  const run = spawnSync(process.execPath, [SERVER, '--report', '--all', '--no-open'],
+    { env, encoding: 'utf8', timeout: 300000 });
+  assert.equal(run.status, 0, run.stderr);
+  const files = reportFiles(home);
+  assert.equal(files.length, 2, 'the index and the page of the readable agent');
+  for (const f of files) {
+    assert.ok(statSync(f).size > 0, `${f} is empty`);
+    assert.ok(!f.includes('ghost'), 'no file is reserved for the unreadable agent');
+  }
+  const indexHtml = readFileSync(run.stdout.trim(), 'utf8');
+  const d = dataBlock(indexHtml);
+  const ghost = d.agents.find((a) => a.label === 'ghost');
+  assert.equal(ghost.file, null);
+  assert.equal(ghost.state, 'none');
+  assert.ok(!('ghost' in d.pages), 'the link map holds only pages that were written');
+  const realFile = d.agents.find((a) => a.label === 'real-one').file;
+  assert.deepEqual(Object.keys(dataBlock(readFileSync(join(home, '.aiss', 'reports', realFile), 'utf8')).pages), ['real-one']);
+  const page = runPage(indexHtml);
+  assert.ok(page.text.includes('not read') && page.text.includes('The events of ghost could not be read'));
+});
+
+test('81. report notes and empty states: wording, cap sentence only when the read stopped, "-" in the index', async () => {
+  const { html } = await reportModules();
+  const make = (read, mode) => html.buildAgentPage({
+    label: 'n', cryptoId: 'c'.repeat(64), algorithm: 'AISS-2.1',
+    verdict: { state: 'valid', checked: read.total, position: null, reason: '' },
+    read: { rows: [], consumed: 0, changed: false, gaps: [], gapsMore: false, capped: false, anomaly: false, bytes: 0, ...read },
+    mode, generatedAt: new Date(1700001000000), version: '9.9.9', pages: {}, own: null,
+  });
+  const rowsOf = (n) => Array.from({ length: n }, (_, i) => ({ p: i + 1, t: 1, y: 't', h: HASH(i + 1), x: '{}', xt: 0, r: [], rm: 0 }));
+  // 3 events, one too large: only the "could not be loaded" note, no cap sentence
+  const left = dataBlock(make({ rows: [rowsOf(3)[0], rowsOf(3)[2]], total: 3, consumed: 3, gaps: [2] }, 'all')).notes.join('\n');
+  assert.ok(left.includes('could not be loaded') && !left.includes('Showing the latest') && !left.includes('--all mode'), left);
+  // the read stopped at its limit: the cap sentence appears
+  const stopped = dataBlock(make({ rows: rowsOf(3), total: 1500, consumed: 1000 }, 'all')).notes.join('\n');
+  assert.ok(stopped.includes('Showing the latest 3 of 1500 events.') && stopped.includes('--all mode each page holds the latest 1000'));
+  const single = dataBlock(make({ rows: rowsOf(3), total: 9000, consumed: 5000 }, 'single')).notes.join('\n');
+  assert.ok(single.includes('up to 5000') && !single.includes('--all mode'));
+  // empty agent page
+  const empty = make({ total: 0 }, 'single');
+  assert.ok(!empty.includes('has an identity'));
+  const e = runPage(empty.replace('"state":"valid"', '"state":"empty"'));
+  assert.ok(e.text.includes('No events were found in this store for this agent.'));
+  assert.ok(!e.text.includes('Latest event hash'));
+  assert.ok(appFallback(empty).includes('No events were found in this store for this agent.'));
+  // the index shows "-" for an agent without events
+  const idx = html.buildIndexPage({ generatedAt: new Date(1700001000000), version: '9.9.9', notes: [], pages: { z: 'report-z-1.html' },
+    skipped: [], withoutIdentity: 0, agents: [{ label: 'z', file: 'report-z-1.html', events: 0, last: null, state: 'empty', checked: 0, rows: [] }] });
+  const ix = runPage(idx);
+  assert.ok(ix.texts.includes('-') && !ix.text.includes('unknown time'));
+});
+
+test('82. report page: filters, order and paging through real controls; hostile input stays text', async () => {
+  const html = await synthPage(manyItems());
+  const run = runPage(html);
+  const items = manyItems();
+  assert.equal(run.eventIds.length, 50);
+  assert.equal(run.eventIds[0], 'e120');
+  assert.ok(run.button('Previous page').disabled && !run.button('Next page').disabled);
+  assert.ok(run.text.includes('120 of 120 loaded events match the filters.'));
+  run.click('Next page');
+  assert.equal(run.eventIds[0], 'e70');
+  run.click('Previous page');
+  assert.equal(run.eventIds[0], 'e120');
+  // text filter: case-insensitive, String.includes
+  run.set('f-text', 'NEEDLE', 'input');
+  assert.ok(run.text.includes('12 of 120 loaded events match the filters.'));
+  assert.deepEqual(run.eventIds.slice(0, 3), ['e120', 'e110', 'e100']);
+  // type, client and session combine
+  run.set('f-text', '', 'input');
+  run.set('f-type', '1');
+  const odd = items.filter((i) => i.event_type === 'odd').length;
+  assert.ok(run.text.includes(`${odd} of 120 loaded events match the filters.`));
+  run.set('f-client', '0'); // cl-a
+  const both = items.filter((i) => i.event_type === 'odd' && i.payload._mcp.client.name === 'cl-a').length;
+  assert.ok(run.text.includes(`${both} of 120 loaded events match the filters.`));
+  run.set('f-session', '0'); // s-one
+  const three = items.filter((i) => i.event_type === 'odd' && i.payload._mcp.client.name === 'cl-a' && i.position <= 60).length;
+  assert.ok(run.text.includes(`${three} of 120 loaded events match the filters.`));
+  for (const id of ['f-type', 'f-client', 'f-session']) run.set(id, '');
+  // dates are UTC days, inclusive
+  run.set('f-from', '2024-01-01');
+  run.set('f-to', '2024-01-10');
+  const inRange = items.filter((i) => dayOf(i.timestamp) >= '2024-01-01' && dayOf(i.timestamp) <= '2024-01-10').length;
+  assert.ok(inRange > 0 && run.text.includes(`${inRange} of 120 loaded events match the filters.`));
+  run.set('f-from', '');
+  run.set('f-to', '');
+  // oldest first
+  run.set('f-order', 'old');
+  assert.equal(run.eventIds[0], 'e1');
+  run.set('f-order', 'new');
+  // hostile input in the controls: treated as literal text or ignored, never as a pattern or markup
+  for (const bad of ['(', '.*', '\\', '[', '</script><img src=x>', '*', '$^', EVIL]) {
+    run.set('f-text', bad, 'input');
+    assert.ok(run.text.includes('0 of 120 loaded events match the filters.'), JSON.stringify(bad));
+  }
+  run.set('f-text', '', 'input');
+  for (const bad of ['99999', 'abc', '-1', '1e3', '<b>']) {
+    run.set('f-type', bad);
+    assert.ok(run.text.includes('120 of 120 loaded events match the filters.'), bad);
+  }
+  for (const bad of ['2024-13-45', '2024-1-1', 'x', '<b>', '2024-01-01T00:00']) {
+    run.set('f-from', bad);
+    assert.ok(run.text.includes('120 of 120 loaded events match the filters.'), bad);
+  }
+  run.assertClean();
+  assert.ok(run.log.texts.every((t) => !/[\u2028\u2029\u202e]/.test(t)));
+  // no storage and no address are touched
+  assert.ok(!/localStorage|sessionStorage|location\.(search|href)/.test(scriptOf(html)));
+});
+
+test('83. report page: hostile type, client and session names in the controls are inert option text', async () => {
+  const items = [1, 2, 3].map((p) => item(p, { event_type: EVIL + p, payload: metaOf(EVIL + p, EVIL + p) }));
+  const run = runPage(await synthPage(items));
+  const options = run.nodes((n) => n.tag === 'option');
+  assert.equal(options.length, 3 * 3 + 3 + 2, 'three lists of three values, three "all" entries and the order');
+  for (const o of options) assert.ok(o.attrs.get('value') === '' || /^([0-9]{1,6}|new|old)$/.test(o.attrs.get('value')));
+  assert.ok(run.log.texts.every((t) => !/[\u2028\u2029\u202e]/.test(t)));
+  run.set('f-type', '1');
+  assert.ok(run.text.includes('1 of 3 loaded events match the filters.'));
+});
+
+test('84. report page: event detail, fragment handling, previous and next, references, truncation', async () => {
+  const items = manyItems();
+  items[4] = item(5, { timestamp: 1700000000 + 5 * 86400, event_type: 'odd',
+    payload: { long: 'q'.repeat(5000), ...metaOf('cx', 'sx', { refs: [{ agent_id: 'id', label: 'other', event_hash: HASH(9), position: 4 }] }) } });
+  const opts = { mode: 'all', pages: { other: 'report-other-1.html' }, own: 'report-own.html' };
+  const html = await synthPage(items, opts);
+  const run = runPage(html, { hash: '#e5' });
+  assert.ok(run.text.includes('Event #5'));
+  assert.ok(run.text.includes(`hash of the previous event (position 4): ${HASH(4)}`));
+  assert.ok(run.text.includes('Client version') && run.text.includes('cx') && run.text.includes('sx'));
+  assert.ok(run.text.includes('other #4 ('));
+  assert.ok(run.hrefs.includes('report-other-1.html#e4'));
+  assert.ok(run.text.includes('truncated, '));
+  assert.ok(run.text.includes('not authenticated'));
+  assert.ok(!run.text.includes('Text in payload'), 'the filters are hidden while one event is shown');
+  assert.equal(run.eventIds.filter((i) => i === 'e5').length, 1);
+  run.click('Next event (#6)');
+  assert.ok(run.text.includes('Event #6'));
+  run.click('Previous event (#5)');
+  assert.ok(run.text.includes('Event #5'));
+  run.click('Back to the list');
+  assert.ok(run.text.includes('Text in payload'));
+  assert.ok(run.eventIds.includes('e5'), 'the list opens on the page that holds the event');
+  assert.ok(!run.eventIds.includes('e120'), 'not the first page');
+  // not loaded, and not in a gap
+  const part = runPage(await synthPage(items.slice(49), { total: 120 }), { hash: '#e3' });
+  assert.ok(part.text.includes('Event #3 is not loaded in this page.'));
+  const first = runPage(await synthPage(items.slice(49), { total: 120 }), { hash: '#e50' });
+  assert.ok(first.text.includes('Previous event (#49): not loaded'));
+  // an event that the bridge left out
+  const gapped = runPage(await synthPage([item(1), item(2), item(4)], { total: 4, gaps: [3] }), { hash: '#e3' });
+  assert.ok(gapped.text.includes('Event #3 is not loaded (larger than the answer limit): read it with the export tool.'));
+  // only the strict fragment counts
+  for (const hash of ['#e5x', '#E5', '#e1234567890', '#e5;x', '#', '#e', '#e-5', '#e5 ', '#/e5', '#e05<b>']) {
+    const r = runPage(html, { hash });
+    assert.ok(!r.text.includes('Event #5') && !r.text.includes('is not loaded in this page'), JSON.stringify(hash));
+  }
+  run.assertClean();
+});
+
+test('85. report index: client and agent filters, paging, links only for pages of the run', async () => {
+  const { html, data } = await reportModules();
+  const mk = (label, file, n, clientName) => ({
+    label, file, events: n, last: 1700000000 + n, state: 'valid', checked: n,
+    rows: Array.from({ length: n }, (_, i) => data.shapeRow(item(i + 1, {
+      timestamp: 1700000000 + i, payload: metaOf(i % 2 ? clientName : 'cl-shared', 's'),
+    }))),
+  });
+  const agents = [mk('one', 'report-one-1.html', 80, 'cl-one'), mk('two', 'report-two-1.html', 80, 'cl-two'),
+    mk('four', null, 40, 'cl-four')];
+  const page = html.buildIndexPage({ generatedAt: new Date(1700001000000), version: '9.9.9', agents, skipped: [],
+    withoutIdentity: 0, notes: [], pages: { one: 'report-one-1.html', two: 'report-two-1.html' } });
+  const run = runPage(page);
+  assert.ok(run.text.includes('200 of 200 listed events match the filters.'));
+  assert.ok(run.text.includes('Page 1 of 4'));
+  run.click('Next page');
+  assert.ok(run.text.includes('Page 2 of 4'));
+  const allowed = /^report-(one|two)-1\.html(#e[0-9]{1,9})?$/;
+  assert.ok(run.hrefs.length > 0 && run.hrefs.every((h) => allowed.test(h)), run.hrefs.join(' '));
+  // the agent without a page is plain text
+  run.set('f-agent', '0'); // four (sorted: four, one, two)
+  assert.ok(run.text.includes('40 of 200 listed events match the filters.'));
+  assert.ok(run.text.includes('four #'));
+  assert.ok(!run.hrefs.some((h) => h.includes('four')));
+  run.set('f-agent', '');
+  run.set('f-client', '0'); // cl-four
+  assert.ok(run.text.includes('20 of 200 listed events match the filters.'));
+  run.set('f-agent', '2'); // two + cl-four: nothing
+  assert.ok(run.text.includes('0 of 200 listed events match the filters.'));
+  run.assertClean();
+});
+
+test('86. report fallback: inside the container, 100 latest events as a table, escaped; the script replaces it', async () => {
+  const items = Array.from({ length: 150 }, (_, i) => item(i + 1, { event_type: i === 149 ? '</td><img src=x>' : 'step',
+    payload: metaOf(i === 149 ? '<b>c</b>' : 'cl', 's') }));
+  const html = await synthPage(items, { label: 'a<b>' });
+  const fb = appFallback(html);
+  assert.ok(!/<noscript/.test(html));
+  assert.equal([...fb.matchAll(/<tr><td>/g)].length, 100);
+  assert.ok(fb.indexOf('<td>150</td>') < fb.indexOf('<td>149</td>'), 'newest first');
+  assert.ok(!fb.includes('<td>50</td>') && fb.includes('<td>51</td>'));
+  assert.ok(fb.includes(HASH(150).slice(0, 12)) && fb.includes(HASH(150)), 'short hashes in the table, the full tip hash below');
+  assert.ok(fb.includes('Chain valid: 150 events checked'));
+  assert.ok(fb.includes('&lt;/td&gt;&lt;img src=x&gt;') && fb.includes('&lt;b&gt;c&lt;/b&gt;'));
+  assert.ok(!fb.includes('<img') && !/<script/i.test(fb) && !fb.includes('<b>'));
+  // the script clears the fallback only after it built the page; unreadable data leaves it alone
+  const run = runPage(html);
+  assert.equal(run.log.clears >= 1, true);
+  const broken = runPage(html, { json: '{not json' });
+  assert.equal(broken.log.clears, 0);
+  assert.deepEqual(broken.root.children, []);
+  const script = scriptOf(html);
+  assert.ok(script.indexOf("root.textContent = ''") > script.indexOf('var parts ='), 'the container is cleared after the page is built');
+});
+
+test('87. README: report section states the commands, the limits and the security model, neutrally', () => {
+  const readme = readFileSync(join(ROOT, 'README.md'), 'utf8');
+  const section = readme.slice(readme.indexOf('<!-- REPORT-START -->'), readme.indexOf('<!-- REPORT-END -->'));
+  for (const needle of ['--report <agent_id>', '--report --all', '--no-open', '~/.aiss/reports/', '5000', '1000', '64 MiB', '8 MiB',
+    'not authenticated', 'Content-Security-Policy', 'does not check the signatures again', '#e<position>']) {
+    assert.ok(section.includes(needle), needle);
+  }
+  assert.ok(!/certif|complian|conform/i.test(section), 'no conformity claim');
 });
 
 // ── real home untouched ─────────────────────────────────────────────────────
