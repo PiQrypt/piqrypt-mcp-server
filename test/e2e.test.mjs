@@ -811,6 +811,141 @@ test('20. report.ts never uses a shell', () => {
   assert.ok(/spawn\(command, \[path\]/.test(source), 'the opener is started with an argument array');
 });
 
+// ── 21 ──────────────────────────────────────────────────────────────────────
+// Raw JSON-RPC on stdio, no SDK client, protocol version 2024-11-05 (what older clients speak).
+// The expected values are the answers of 1.7.0 (previous SDK line): the SDK upgrade must not
+// change what a client sees.
+test('21. raw JSON-RPC 2024-11-05: initialize, tools/list, stamp, verify, search, errors', needsPython, LONG, async () => {
+  const home = newHome();
+  const proc = spawn(process.execPath, [SERVER], { env: envFor(home), stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
+  const exited = new Promise((r) => proc.on('exit', r));
+  const lines = [];
+  const waiting = new Map();
+  let buffer = '';
+  let stderr = '';
+  proc.stdout.setEncoding('utf8');
+  proc.stderr.setEncoding('utf8');
+  proc.stderr.on('data', (d) => { stderr += d; });
+  proc.stdout.on('data', (d) => {
+    buffer += d;
+    let i;
+    while ((i = buffer.indexOf('\n')) >= 0) {
+      const line = buffer.slice(0, i);
+      buffer = buffer.slice(i + 1);
+      if (!line.trim()) continue;
+      lines.push(line);
+      const msg = JSON.parse(line);
+      const w = waiting.get(msg.id);
+      if (w) { waiting.delete(msg.id); w(msg); }
+    }
+  });
+  let nextId = 100;
+  const rpc = (method, params) => new Promise((resolveP, rejectP) => {
+    const id = nextId++;
+    const timer = setTimeout(() => rejectP(new Error(`timeout on ${method}`)), 600000);
+    waiting.set(id, (m) => { clearTimeout(timer); resolveP(m); });
+    const msg = { jsonrpc: '2.0', id, method };
+    if (params !== undefined) msg.params = params;
+    proc.stdin.write(JSON.stringify(msg) + '\n');
+  });
+  const call = (name, args) => rpc('tools/call', { name, arguments: args });
+  const body = (m) => JSON.parse(m.result.content[0].text);
+  const keys = (o) => Object.keys(o).sort();
+  try {
+    const pkg = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8'));
+    const init = await rpc('initialize', {
+      protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'test-client-a', version: '0.0.1' },
+    });
+    assert.equal(init.jsonrpc, '2.0');
+    assert.deepEqual(init.result, {
+      protocolVersion: '2024-11-05',
+      capabilities: { tools: {} },
+      serverInfo: { name: 'piqrypt-mcp-server', version: pkg.version },
+    });
+    proc.stdin.write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }) + '\n');
+
+    const list = await rpc('tools/list', {});
+    assert.deepEqual(keys(list.result), ['tools']);
+    assert.deepEqual(list.result.tools.map((t) => t.name), [
+      'piqrypt_stamp_event', 'piqrypt_verify_chain', 'piqrypt_export_audit', 'piqrypt_search_events']);
+    const byName = Object.fromEntries(list.result.tools.map((t) => [t.name, t]));
+    for (const t of list.result.tools) {
+      assert.deepEqual(keys(t), ['description', 'inputSchema', 'name']);
+      assert.equal(typeof t.description, 'string');
+      assert.equal(t.inputSchema.type, 'object');
+    }
+    assert.deepEqual(keys(byName.piqrypt_stamp_event.inputSchema.properties), ['agent_id', 'payload', 'previous_hash']);
+    assert.deepEqual(byName.piqrypt_stamp_event.inputSchema.required, ['agent_id', 'payload']);
+    assert.deepEqual(keys(byName.piqrypt_verify_chain.inputSchema.properties), ['agent_id', 'events']);
+    assert.deepEqual(byName.piqrypt_verify_chain.inputSchema.required, []);
+    assert.deepEqual(keys(byName.piqrypt_export_audit.inputSchema.properties), ['agent_id', 'certified', 'output_format']);
+    assert.deepEqual(byName.piqrypt_export_audit.inputSchema.required, ['agent_id']);
+    assert.deepEqual(keys(byName.piqrypt_search_events.inputSchema.properties),
+      ['agent_id', 'contains', 'event_type', 'from_timestamp', 'full', 'limit', 'to_timestamp']);
+    assert.equal(byName.piqrypt_search_events.inputSchema.required, undefined);
+
+    const agent = 'raw-protocol';
+    const s1 = await call('piqrypt_stamp_event', { agent_id: agent, payload: { event_type: 'decision', note: 'one' } });
+    const s2 = await call('piqrypt_stamp_event', { agent_id: agent, payload: { event_type: 'decision', note: 'two' } });
+    assert.deepEqual(keys(s1.result), ['content']);
+    assert.equal(s1.result.content.length, 1);
+    assert.equal(s1.result.content[0].type, 'text');
+    assert.equal(s1.result.isError, undefined);
+    const st1 = body(s1);
+    const st2 = body(s2);
+    assert.deepEqual(keys(st1), ['agent_id', 'algorithm', 'cryptographic_agent_id', 'event', 'event_hash',
+      'key_protection', 'key_warning', 'position', 'previous_hash']);
+    assert.deepEqual(keys(st1.event), ['agent_id', 'nonce', 'payload', 'previous_hash', 'signatures', 'timestamp', 'version']);
+    assert.equal(st1.position, 1);
+    assert.equal(st2.position, 2);
+    assert.equal(st2.previous_hash, st1.event_hash);
+
+    const v = body(await call('piqrypt_verify_chain', { agent_id: agent }));
+    assert.deepEqual(keys(v), ['agent_id', 'cryptographic_agent_id', 'events_checked', 'source', 'valid']);
+    assert.equal(v.valid, true);
+    assert.equal(v.events_checked, 2);
+    assert.equal(v.source, 'stored chain');
+
+    const s = body(await call('piqrypt_search_events', { agent_id: agent, event_type: 'decision' }));
+    assert.deepEqual(keys(s), ['count', 'events', 'full', 'order', 'total_matches', 'truncated']);
+    assert.equal(s.count, 2);
+    assert.deepEqual(keys(s.events[0]), ['agent_id', 'event_hash', 'event_type', 'payload', 'position', 'timestamp']);
+
+    const unknown = await call('no_such_tool', { a: 1 });
+    assert.deepEqual(unknown.result, { content: [{ type: 'text', text: 'Error: Unknown tool: no_such_tool' }], isError: true });
+    const noArgs = await rpc('tools/call', { name: 'piqrypt_verify_chain' });
+    assert.deepEqual(noArgs.error, { code: -32603, message: 'Missing arguments' });
+    const badAgent = await call('piqrypt_stamp_event', { agent_id: 'bad id!', payload: {} });
+    assert.equal(badAgent.result.isError, true);
+    assert.match(badAgent.result.content[0].text, /^Error: invalid agent_id/);
+    const noMethod = await rpc('no/such/method', {});
+    assert.deepEqual(noMethod.error, { code: -32601, message: 'Method not found' });
+    const ping = await rpc('ping');
+    assert.deepEqual(ping.result, {});
+
+    // stdout carries nothing but JSON-RPC messages
+    for (const line of lines) assert.equal(JSON.parse(line).jsonrpc, '2.0');
+    assert.ok(stderr.startsWith('PiQrypt MCP Server running on stdio'), stderr);
+  } finally {
+    proc.kill();
+    await exited;
+  }
+});
+
+// ── 22 ──────────────────────────────────────────────────────────────────────
+// Floor for zod: older releases can exhaust memory while validating oversized collections
+// (GHSA-mrhx-c7xc-m3w5). The SDK accepts zod 3.25 or 4, so only the direct dependency
+// in package.json guarantees the floor for users.
+test('22. the resolved zod version is 4.6.6 or newer', () => {
+  const resolved = JSON.parse(readFileSync(join(ROOT, 'node_modules', 'zod', 'package.json'), 'utf8')).version;
+  const [major, minor, patch] = resolved.split('.').map((n) => parseInt(n, 10));
+  assert.ok(
+    major > 4 || (major === 4 && (minor > 6 || (minor === 6 && patch >= 6))),
+    `zod ${resolved} is below 4.6.6`);
+  const declared = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8')).dependencies.zod;
+  assert.equal(declared, '^4.6.6', 'package.json must declare zod ^4.6.6');
+});
+
 // ── real home untouched ─────────────────────────────────────────────────────
 after(() => {
   assert.equal(snapshot(join(REAL_HOME, '.piqrypt')), REAL_BEFORE.piqrypt, 'the real .piqrypt changed');
