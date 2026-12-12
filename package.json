@@ -1,7 +1,7 @@
 {
     "name": "@piqrypt/mcp-server",
     "version": "1.7.0",
-    "description": "MCP server that signs and hash-chains AI agent events with hybrid Ed25519 + ML-DSA-65 signatures, on the open AISS standard. Local keys. Free & open source.",
+    "description": "Tamper-evident audit trail for AI assistants over MCP: each event is signed (Ed25519 + ML-DSA-65) and chained by hash. Local keys, no account, free, MIT.",
     "main": "dist/index.js",
     "bin": {
         "piqrypt-mcp-server": "dist/index.js"
@@ -32,10 +32,22 @@
         "tamper-evident",
         "proof-of-continuity",
         "pcp",
-        "trust"
+        "trust",
+        "mcp-server",
+        "model-context-protocol",
+        "audit-log",
+        "logbook",
+        "provenance",
+        "digital-signature",
+        "append-only",
+        "llm"
     ],
     "author": "PiQrypt Inc.",
     "license": "MIT",
+    "homepage": "https://github.com/PiQrypt/piqrypt-mcp-server#readme",
+    "bugs": {
+        "url": "https://github.com/PiQrypt/piqrypt-mcp-server/issues"
+    },
     "dependencies": {
         "@modelcontextprotocol/sdk": "^1.32.2",
         "zod": "^4.6.6"

@@ -4065,6 +4065,35 @@ test('92. --report --all: two folders with the same label give one page, one not
     for (const file of Object.values(d.pages)) assert.ok(names.includes(file));
   });
 
+// ── 93 ──────────────────────────────────────────────────────────────────────
+// The files that describe the package to registries must match the server that is built.
+test('93. metadata: smithery.json, server.json and package.json match the built server', async () => {
+  const json = (name) => JSON.parse(readFileSync(join(ROOT, name), 'utf8'));
+  const pkg = json('package.json');
+  const registry = json('server.json');
+  const smithery = json('smithery.json');
+  const listed = await withClient(envFor(newHome()), async (c) => (await c.request('tools/list')).tools);
+  assert.deepEqual(smithery.tools.map((t) => t.name), listed.map((t) => t.name), 'tool names, in order');
+  const types = (schema) => Object.entries(schema.properties ?? {}).map(([name, p]) => [name, p.type]);
+  const texts = (schema) => Object.entries(schema.properties ?? {}).map(([name, p]) => [name, p.description]);
+  for (const [i, tool] of listed.entries()) {
+    const file = smithery.tools[i];
+    assert.equal(file.description, tool.description, `${tool.name}: description`);
+    assert.deepEqual(file.inputSchema.required, tool.inputSchema.required, `${tool.name}: required`);
+    assert.deepEqual(types(file.inputSchema), types(tool.inputSchema), `${tool.name}: property names and types`);
+    assert.deepEqual(texts(file.inputSchema), texts(tool.inputSchema), `${tool.name}: property descriptions`);
+    assert.deepEqual(file.inputSchema, tool.inputSchema, `${tool.name}: the whole input schema`);
+  }
+  assert.equal(pkg.name, registry.packages[0].identifier);
+  assert.equal(pkg.version, registry.version);
+  assert.equal(pkg.version, registry.packages[0].version);
+  assert.ok(registry.description.length <= 100, `server.json description: ${registry.description.length}`);
+  assert.ok(registry.title.length <= 100, `server.json title: ${registry.title.length}`);
+  assert.equal(new Set(pkg.keywords).size, pkg.keywords.length, 'duplicate keyword');
+  assert.equal(pkg.description, 'Tamper-evident audit trail for AI assistants over MCP: each event is signed ' +
+    '(Ed25519 + ML-DSA-65) and chained by hash. Local keys, no account, free, MIT.');
+});
+
 // ── real home untouched ─────────────────────────────────────────────────────
 after(() => {
   assert.equal(snapshot(join(REAL_HOME, '.piqrypt')), REAL_BEFORE.piqrypt, 'the real .piqrypt changed');

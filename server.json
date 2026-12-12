@@ -1,11 +1,13 @@
 {
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.github.PiQrypt/audit-trail",
-  "description": "Hash-chained agent events signed with hybrid Ed25519 + ML-DSA-65. Local keys, open AISS standard.",
+  "title": "PiQrypt Audit Trail",
+  "description": "Tamper-evident audit trail for AI assistants: signed, hash-chained events. Local keys, free.",
   "repository": {
     "url": "https://github.com/PiQrypt/piqrypt-mcp-server",
     "source": "github"
   },
+  "websiteUrl": "https://piqrypt.com",
   "version": "1.7.0",
   "packages": [
     {
@@ -14,7 +16,37 @@
       "version": "1.7.0",
       "transport": {
         "type": "stdio"
-      }
+      },
+      "environmentVariables": [
+        {
+          "name": "PIQRYPT_KEY_PASSPHRASE",
+          "description": "Optional. Passphrase (8 characters or more) that encrypts new agent keys. It is the weakest choice, because it is written in your client configuration: leave it empty to use the operating system keystore. If neither is available, new agents are refused.",
+          "isRequired": false,
+          "isSecret": true
+        },
+        {
+          "name": "PIQRYPT_SESSION_ID",
+          "description": "Identifier of the current session, recorded in every event.",
+          "isRequired": false
+        },
+        {
+          "name": "PIQRYPT_SESSION_ENV",
+          "description": "Name of an environment variable whose value is used as the session identifier. That value is written into every signed event: never name a variable that holds a secret.",
+          "isRequired": false
+        },
+        {
+          "name": "PIQRYPT_PYTHON",
+          "description": "Path of a Python interpreter to use. It is used only if it already has aiss-standard 2.1.0 or later with a working post-quantum backend; otherwise the private environment is used.",
+          "isRequired": false,
+          "format": "filepath"
+        },
+        {
+          "name": "PIQRYPT_MCP_HOME",
+          "description": "Folder of the private Python environment. Default: .piqrypt-mcp in your home folder (the environment is the venv folder inside it).",
+          "isRequired": false,
+          "format": "filepath"
+        }
+      ]
     }
   ]
 }

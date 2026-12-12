@@ -1,6 +1,6 @@
 {
   "name": "PiQrypt MCP Server",
-  "description": "Signed, hash-chained agent events over the Model Context Protocol. Hybrid Ed25519 + ML-DSA-65 signatures (AISS-2.1), local keys, open standard.",
+  "description": "Tamper-evident audit trail for AI assistants over MCP. Each event is signed with hybrid Ed25519 + ML-DSA-65 (AISS-2.1) and chained by hash. Keys and events stay on your machine.",
   "license": "MIT",
   "homepage": "https://piqrypt.com",
   "author": {
@@ -28,99 +28,156 @@
   "tools": [
     {
       "name": "piqrypt_stamp_event",
-      "description": "Record an agent decision as a signed, hash-chained event (hybrid Ed25519 + ML-DSA-65, AISS-2.1). The first event of an agent starts its chain; later events chain automatically. The recorded time is this machine's clock; the free edition has no third-party timestamp.",
+      "description": "Record an agent decision as a signed, hash-chained event. Each event is signed with hybrid Ed25519 + ML-DSA-65 (a FIPS 204 algorithm) and linked to the previous event of the same agent_id; the first event of an agent starts its chain. Keys are generated and kept locally, encrypted at rest: the secret that opens them is kept in this machine's OS keystore, or comes from PIQRYPT_KEY_PASSPHRASE when it is set. A new agent is refused when neither is available, unless PIQRYPT_UNSAFE_ALLOW_CLEAR_KEYS=1 stores its keys unencrypted. Returns the event hash, its position in the chain, whether the keys are encrypted at rest (key_protection) and where their secret is kept (key_source: os-keystore, env or none); when the keys are not encrypted, the answer carries a key_warning. Pass compact true for a short answer. Optional refs (up to 8 {agent_id, event_hash}) tie the event to events of other agents of this store. Omit agent_id unless the user names an agent. Every event carries a reserved _mcp key added by the server (client name and version as the client declared them, and a session id): signed, but not authenticated. The recorded time is this machine's clock; the free edition has no third-party timestamp.",
       "inputSchema": {
         "type": "object",
-        "required": ["agent_id", "payload"],
         "properties": {
           "agent_id": {
             "type": "string",
-            "description": "Agent identifier: 1 to 64 characters among letters, digits, _ . -"
+            "description": "Agent identifier, 1 to 64 characters among letters, digits, \"_\", \".\" and \"-\" (e.g., \"trading_bot_v1\"). Omit it unless the user names an agent: events are then recorded for a default agent of this client (\"default-\" followed by the client name). The same agent_id always means the same identity and the same chain."
           },
           "payload": {
             "type": "object",
-            "description": "Decision data to sign (JSON object, 256 KiB at most)"
+            "description": "Event payload containing decision data (JSON object, 256 KiB at most, the server's _mcp key included). The key _mcp is reserved: the server adds it to every event (client name and version, session id) and a payload that contains it is refused. Those values are declared by the client process: they are signed, not authenticated."
           },
           "previous_hash": {
             "type": "string",
-            "description": "Optional. Must equal the current chain tip, otherwise the call is refused"
+            "description": "Optional hash of the previous event. Must equal the current chain tip, otherwise the call is refused."
+          },
+          "refs": {
+            "type": "array",
+            "maxItems": 8,
+            "description": "Optional cross references: up to 8 events of other agents of this store that this event points to. Each item is {agent_id, event_hash} with the full event hash (128 lowercase hexadecimal characters) returned by piqrypt_stamp_event or piqrypt_search_events. Every reference is checked before anything is written: the agent must exist here and its chain must contain that event; a reference to the agent being stamped, or a duplicate, is refused. Recorded and signed in the _mcp key. It proves that the event existed in this local store when this one was stamped; it does not authenticate the client.",
+            "items": {
+              "type": "object",
+              "properties": {
+                "agent_id": {
+                  "type": "string",
+                  "description": "Label of the referenced agent"
+                },
+                "event_hash": {
+                  "type": "string",
+                  "description": "Full hash of the referenced event"
+                }
+              },
+              "required": [
+                "agent_id",
+                "event_hash"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "compact": {
+            "type": "boolean",
+            "description": "Set true to leave the signed event (about 5 KB) out of the answer. The event is still signed, verified and stored; agent_id, position, event_hash and previous_hash are enough to chain and to find it again with piqrypt_search_events.",
+            "default": false
           }
-        }
+        },
+        "required": [
+          "payload"
+        ]
       }
     },
     {
       "name": "piqrypt_verify_chain",
-      "description": "Verify an array of events against the agent's local public keys. Returns valid, events_checked and the first failing event.",
+      "description": "Verify events: signatures (both algorithms), hash links and agent identity, using the public keys of the agent's local identity. Pass events, or only an agent_id to verify that agent's whole stored chain without resending it. Reports the first failing event and why. A valid chain shows that no event was changed or inserted, and that none was removed from the middle of the chain. Deleting the most recent events cannot be detected from the chain alone. An empty list or a single event is not proof of a chain; events_checked says how many were examined.",
       "inputSchema": {
         "type": "object",
-        "required": ["events"],
         "properties": {
           "events": {
             "type": "array",
-            "description": "Array of AISS-stamped events to verify"
+            "description": "Array of PiQrypt events to verify. Optional when agent_id is given: the agent's stored chain is then verified.",
+            "items": {
+              "type": "object"
+            }
           },
           "agent_id": {
             "type": "string",
-            "description": "Optional agent identifier whose stored identity is used"
+            "description": "Optional agent identifier whose local identity is used for verification. Without events, its whole stored chain is verified. If both are omitted the call is an error; with events only, the identity is looked up from the first event."
           }
-        }
+        },
+        "required": []
       }
     },
     {
       "name": "piqrypt_export_audit",
-      "description": "Export an agent's events, public keys and a verification summary as an uncertified JSON archive. Certified exports and .pqz belong to the full PiQrypt edition.",
+      "description": "Export an agent's events as a portable JSON archive with the public keys and a chain verification summary. The archive is written to a file under ~/.aiss/exports and its path is returned; it is also returned inline when it is 64 KiB or less. The archive is never certified (certified is always false): certified exports and .pqz archives belong to the full PiQrypt edition.",
       "inputSchema": {
         "type": "object",
-        "required": ["agent_id"],
         "properties": {
           "agent_id": {
             "type": "string",
-            "description": "Agent to export"
+            "description": "Agent ID to export"
           },
           "certified": {
             "type": "boolean",
-            "description": "Accepted for compatibility; the answer always has certified: false",
+            "description": "Accepted for compatibility; the answer states certified: false and why",
             "default": false
           },
           "output_format": {
             "type": "string",
-            "enum": ["json", "pqz"],
-            "description": "Only json is produced",
+            "enum": [
+              "json",
+              "pqz"
+            ],
+            "description": "Only json is produced; pqz is answered with a json archive and a note",
             "default": "json"
           }
-        }
+        },
+        "required": [
+          "agent_id"
+        ]
       }
     },
     {
       "name": "piqrypt_search_events",
-      "description": "Search stored events, newest first. Filter by agent ID, event type, time range or text in the payload.",
+      "description": "Search stored events, newest first. Filter by agent_id, event type (payload field event_type or type), time range, or text contained in the payload. Results are compact (position, timestamp, event_type, event_hash, payload); set full to also get the signed events. Filter by session or client with the values stored in the _mcp key. Page with offset and the next_offset of the previous answer. The answer is capped at 512 KiB and sets truncated when results were left out; next_offset then still points at the first event not returned.",
       "inputSchema": {
         "type": "object",
         "properties": {
           "agent_id": {
             "type": "string",
-            "description": "Optional agent identifier"
-          },
-          "contains": {
-            "type": "string",
-            "description": "Text that must appear in the payload"
+            "description": "Optional agent identifier; omit to search every agent created by this server"
           },
           "event_type": {
             "type": "string",
-            "description": "Filter by event type"
+            "description": "Filter by event type (e.g., \"trade_executed\", \"decision_made\")"
           },
           "from_timestamp": {
             "type": "number",
-            "description": "Start time (Unix timestamp)"
+            "description": "Start timestamp (Unix UTC seconds)"
           },
           "to_timestamp": {
             "type": "number",
-            "description": "End time (Unix timestamp)"
+            "description": "End timestamp (Unix UTC seconds)"
+          },
+          "contains": {
+            "type": "string",
+            "description": "Case-insensitive text that must appear in the payload"
+          },
+          "session": {
+            "type": "string",
+            "description": "Only events recorded in this session: exact, case-sensitive match against the session_id stored in the event's _mcp key (for example \"env:my-session-1\"). Events recorded before the _mcp key existed never match. Self-declared by the client process: signed, not authenticated."
+          },
+          "client": {
+            "type": "string",
+            "description": "Only events recorded by this client name: exact, case-sensitive match against the name stored in the event's _mcp key (not the default-<slug> agent label). Events recorded before the _mcp key existed never match. Self-declared by the client process: signed, not authenticated."
           },
           "limit": {
             "type": "number",
-            "description": "Max results",
+            "description": "Maximum number of results (up to 1000)",
             "default": 100
+          },
+          "offset": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Number of matching events to skip, after the newest-first sort and before limit (default 0). The answer gives next_offset, the offset of the first event not returned, or null when nothing more matches.",
+            "default": 0
+          },
+          "full": {
+            "type": "boolean",
+            "description": "Also return the complete signed event of each result (about 5 KB each)",
+            "default": false
           }
         }
       }
