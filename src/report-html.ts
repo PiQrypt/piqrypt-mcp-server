@@ -29,6 +29,11 @@ export function visible(value: unknown): string {
     (ch) => `\\u{${(ch.codePointAt(0) ?? 0).toString(16).toUpperCase()}}`);
 }
 
+/** Like visible(), but line feeds stay: for text that is shown on several lines. */
+function visibleKeepingNewlines(value: string): string {
+  return value.split('\n').map(visible).join('\n');
+}
+
 function sha256Base64(text: string): string {
   return createHash('sha256').update(text, 'utf8').digest('base64');
 }
@@ -134,9 +139,43 @@ export function agentNotes(a: AgentPageInput): string[] {
   return notes;
 }
 
+const HEAD_NOT_VALID = 'No chain head statement: the chain is not valid.';
+const HEAD_CHANGED = 'No chain head statement: the chain changed while the page was being read.';
+const HEAD_NOT_LOADED = 'No chain head statement: the latest event is not loaded on this page.';
+export const HEAD_ADVICE = "Keep this statement somewhere this machine's files cannot reach: another disk, a " +
+  'synced folder, a note. If the most recent events are ever deleted, the copy will show it. ' +
+  'A copy is not an independent timestamp.';
+
+/**
+ * The chain head statement, built once at generation: six lines, LF, no trailing newline. It exists
+ * only when the chain is valid, did not change during the read, and its latest event (position equal
+ * to the total) is loaded. An empty chain has neither a statement nor a sentence.
+ */
+export function chainHead(a: AgentPageInput): { head: string | null; note: string | null } {
+  const rows = a.read.rows;
+  if (rows.length === 0 || a.verdict.state === 'empty') return { head: null, note: null };
+  if (a.verdict.state !== 'valid') return { head: null, note: HEAD_NOT_VALID };
+  const total = a.read.total;
+  if (a.read.changed || total === null || a.verdict.checked !== total) return { head: null, note: HEAD_CHANGED };
+  const last = rows[rows.length - 1];
+  if (last.p !== total || !/^[0-9a-f]{128}$/.test(last.h)) return { head: null, note: HEAD_NOT_LOADED };
+  return {
+    head: [
+      'PiQrypt chain head',
+      `agent: ${visible(a.label)}`,
+      `cryptographic id: ${visible(a.cryptoId)}`,
+      `position: ${total}`,
+      `event hash: ${last.h}`,
+      `generated: ${utc(Math.floor(a.generatedAt.getTime() / 1000))}`,
+    ].join('\n'),
+    note: null,
+  };
+}
+
 export function buildAgentPage(a: AgentPageInput): string {
   const notes = agentNotes(a);
   const rows: Row[] = a.read.rows;
+  const { head, note: headNote } = chainHead(a);
   const data = {
     v: 1,
     kind: 'agent',
@@ -150,12 +189,13 @@ export function buildAgentPage(a: AgentPageInput): string {
     verdict: { state: a.verdict.state, checked: a.verdict.checked, position: a.verdict.position,
       reason: a.verdict.reason, headline: headline(a.verdict) },
     notes,
+    head,
+    headNote,
     gaps: a.read.gaps,
     rows,
     pages: a.pages,
     own: a.own,
   };
-  const tip = rows.length ? rows[rows.length - 1].h : '';
   const latest = rows.slice(-100).reverse().map((r) =>
     `<tr><td>${esc(r.p)}</td><td>${esc(utc(r.t))}</td><td>${esc(visible(r.y ?? 'event'))}</td>` +
     `<td>${esc(visible(r.c ?? ''))}</td><td><code>${esc(visible(r.h.slice(0, 12)))}</code></td></tr>`).join('\n');
@@ -178,8 +218,9 @@ ${rows.length ? `<h2>Latest events (newest first, at most 100)</h2>
 ${latest}
 </tbody>
 </table>
-<h2>Latest event hash</h2>
-<p><code>${esc(visible(tip))}</code></p>` : '<p>No events were found in this store for this agent.</p>'}
+<h2>Chain head</h2>
+${head !== null ? `<pre>${esc(visibleKeepingNewlines(head))}</pre>` : headNote !== null ? `<p>${esc(headNote)}</p>` : ''}
+<p>${esc(HEAD_ADVICE)}</p>` : '<p>No events were found in this store for this agent.</p>'}
 `;
   return pageHtml(`Event log of ${a.label}`, data, fallback);
 }

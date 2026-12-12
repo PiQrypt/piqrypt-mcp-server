@@ -3038,15 +3038,17 @@ function appFallback(html) {
 }
 const sha256b64 = (text) => createHash('sha256').update(text, 'utf8').digest('base64');
 
-const ALLOWED_ATTRS = new Set(['class', 'id', 'role', 'tabindex', 'aria-label', 'href', 'for', 'type', 'value', 'hidden']);
+const ALLOWED_ATTRS = new Set(['class', 'id', 'role', 'tabindex', 'aria-label', 'href', 'for', 'type', 'value', 'hidden',
+  'readonly', 'rows']);
 const ALLOWED_EVENTS = new Set(['click', 'input', 'change']);
 const ALLOWED_TAGS = new Set(['div', 'section', 'h1', 'h2', 'p', 'span', 'strong', 'dl', 'dt', 'dd', 'ul', 'ol',
-  'li', 'pre', 'code', 'a', 'table', 'thead', 'tbody', 'tr', 'th', 'td', 'input', 'select', 'option', 'button', 'label']);
+  'li', 'pre', 'code', 'a', 'table', 'thead', 'tbody', 'tr', 'th', 'td', 'input', 'select', 'option', 'button', 'label',
+  'textarea']);
 
 /** Runs the page script against a recording fake document. Returns what it wrote. */
-function runPage(html, { hash, json } = {}) {
+function runPage(html, { hash, json, navigator } = {}) {
   const jsonText = json ?? html.match(/<script type="application\/json" id="piqrypt-data">([\s\S]*?)<\/script>/)[1];
-  const log = { forbidden: [], attrs: [], tags: [], texts: [], clears: 0 };
+  const log = { forbidden: [], attrs: [], tags: [], texts: [], clears: 0, focus: [] };
   class FakeNode {
     constructor(tag) {
       this.tag = tag; this.children = []; this.attrs = new Map(); this.listeners = new Map();
@@ -3064,7 +3066,8 @@ function runPage(html, { hash, json } = {}) {
       if (!this.listeners.has(type)) this.listeners.set(type, []);
       this.listeners.get(type).push(fn);
     }
-    focus() {}
+    focus() { log.focus.push(this); }
+    select() { this.selected = true; }
     set innerHTML(v) { log.forbidden.push('innerHTML'); }
     set outerHTML(v) { log.forbidden.push('outerHTML'); }
     set textContent(v) { log.clears += 1; this.children = v === '' ? [] : [{ text: String(v) }]; }
@@ -3084,6 +3087,7 @@ function runPage(html, { hash, json } = {}) {
   };
   const sandbox = { document };
   if (hash !== undefined) sandbox.location = { hash };
+  if (navigator !== undefined) sandbox.navigator = navigator;
   const context = vm.createContext(sandbox, { codeGeneration: { strings: false, wasm: false } });
   vm.runInContext(scriptOf(html), context, { timeout: 30000 });
   const walk = (node, fn, visibleOnly) => {
@@ -3107,6 +3111,7 @@ function runPage(html, { hash, json } = {}) {
       assert.deepEqual(log.forbidden, [], 'the script used a forbidden API, attribute or event');
       for (const tag of log.tags) assert.ok(ALLOWED_TAGS.has(tag), `tag ${tag}`);
     },
+    get focused() { return log.focus[log.focus.length - 1]; },
     get texts() { return collect(true); },
     get text() { return collect(true).join('\n'); },
     get allText() { return collect(false).join('\n'); },
@@ -3195,6 +3200,12 @@ test('65. report page: exact CSP, hashes recomputed from the file, one script, n
   assert.ok(!/setAttribute\('style'/.test(script));
   assert.equal([...script.matchAll(/location\.hash/g)].length, 2, 'the only part of the address that is read is the fragment');
   assert.ok(!/<noscript/.test(html), 'the fallback lives in the page container');
+  // the clipboard: one feature check and one call, and no other property of navigator
+  assert.equal([...script.matchAll(/navigator/g)].length, 4);
+  assert.equal(script.replace("typeof navigator === 'object' && navigator ? navigator.clipboard : null", '')
+    .replace('navigator.clipboard.writeText(text)', '').includes('navigator'), false);
+  assert.ok(!/navigator\.(?!clipboard\b)/.test(script));
+  assert.ok(script.includes("ok = value === '14';") && script.includes("attr(area, 'rows', '14');"), 'rows: one fixed value');
 });
 
 test('66. report page: hostile values render as inert text', async () => {
@@ -3268,7 +3279,7 @@ test('69. report page: empty chain, one event, many events, gaps, changed chain,
   const e = runPage(empty);
   assert.ok(e.text.includes('No events yet') && !/INVALID/.test(e.text));
   assert.ok(appFallback(empty).includes('No events yet'));
-  assert.ok(!e.text.includes('Latest event hash'), 'no empty tip box without events');
+  assert.ok(!e.text.includes('Chain head') && !e.text.includes('Latest event hash'), 'no head box without events');
   assert.ok(!e.text.includes('has an identity'));
   // one event
   const one = runPage(await synthPage([item(1)]));
@@ -3683,7 +3694,7 @@ test('81. report notes and empty states: wording, cap sentence only when the rea
   assert.ok(!empty.includes('has an identity'));
   const e = runPage(empty.replace('"state":"valid"', '"state":"empty"'));
   assert.ok(e.text.includes('No events were found in this store for this agent.'));
-  assert.ok(!e.text.includes('Latest event hash'));
+  assert.ok(!e.text.includes('Chain head') && !e.text.includes('Latest event hash'));
   assert.ok(appFallback(empty).includes('No events were found in this store for this agent.'));
   // the index shows "-" for an agent without events
   const idx = html.buildIndexPage({ generatedAt: new Date(1700001000000), version: '9.9.9', notes: [], pages: { z: 'report-z-1.html' },
@@ -3866,6 +3877,193 @@ test('87. README: report section states the commands, the limits and the securit
   }
   assert.ok(!/certif|complian|conform/i.test(section), 'no conformity claim');
 });
+
+// ── 88 to 93: chain head statement, keyboard focus, duplicate labels (1.8.0, lot 5b) ──────────────────
+
+const HEAD_SENTENCES = {
+  invalid: 'No chain head statement: the chain is not valid.',
+  changed: 'No chain head statement: the chain changed while the page was being read.',
+  notLoaded: 'No chain head statement: the latest event is not loaded on this page.',
+};
+const HEAD_ADVICE_TEXT = "Keep this statement somewhere this machine's files cannot reach: another disk, a synced folder, a note. " +
+  'If the most recent events are ever deleted, the copy will show it. A copy is not an independent timestamp.';
+const flush = async () => { for (let i = 0; i < 5; i++) await new Promise((r) => setImmediate(r)); };
+const headOf = (html) => dataBlock(html).head;
+const fallbackPre = (html) => {
+  const m = appFallback(html).match(/<h2>Chain head<\/h2>\n<pre>([\s\S]*?)<\/pre>/);
+  return m ? m[1].replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&amp;/g, '&') : null;
+};
+const textareaOf = (run) => {
+  const areas = run.nodes((n) => n.tag === 'textarea');
+  return areas.length ? areas[0].children.map((c) => c.text).join('') : null;
+};
+
+test('88. chain head: the statement is exact, the same in the data, the page and the fallback', async () => {
+  const html = await synthPage([item(1), item(2), item(3)], { label: 'head-agent' });
+  const expected = ['PiQrypt chain head', 'agent: head-agent', `cryptographic id: ${'c'.repeat(64)}`, 'position: 3',
+    `event hash: ${HASH(3)}`, 'generated: 2023-11-14 22:30:00 UTC'].join('\n');
+  const d = dataBlock(html);
+  assert.equal(d.head, expected);
+  assert.equal(d.headNote, null);
+  assert.ok(!d.head.endsWith('\n') && !d.head.includes('\r') && d.head.split('\n').length === 6);
+  const run = runPage(html);
+  assert.equal(textareaOf(run), expected, 'the page shows the same bytes');
+  assert.equal(fallbackPre(html), expected, 'the fallback shows the same bytes');
+  const area = run.nodes((n) => n.tag === 'textarea')[0];
+  assert.equal(area.attrs.get('readonly'), '');
+  assert.equal(area.attrs.get('rows'), '14');
+  assert.ok(run.text.includes('Chain head') && run.text.includes(HEAD_ADVICE_TEXT));
+  assert.ok(appFallback(html).includes(HEAD_ADVICE_TEXT.replace("'", '&#39;')));
+  for (const old of ['Latest event hash', 'Publish this hash']) {
+    assert.ok(!run.allText.includes(old) && !appFallback(html).includes(old), old);
+  }
+  run.assertClean();
+});
+
+test('89. chain head: none, with its sentence, when it would be untrue; never an older hash as the latest', async () => {
+  const check = async (html, sentence) => {
+    const d = dataBlock(html);
+    assert.equal(d.head, null);
+    assert.equal(d.headNote, sentence);
+    const run = runPage(html);
+    assert.ok(run.text.includes(sentence) && run.text.includes('Chain head'));
+    assert.equal(run.nodes((n) => n.tag === 'textarea').length, 0);
+    assert.ok(!run.allText.includes('event hash:') && !run.allText.includes('Copy the statement'));
+    const fb = appFallback(html);
+    assert.ok(fb.includes(`<p>${sentence}</p>`) && !fb.includes('<pre>') && !fb.includes('event hash:'));
+    assert.equal(fallbackPre(html), null);
+  };
+  // the chain is not valid
+  await check(await synthPage([item(1), item(2)], { verdict: { state: 'invalid', checked: 2, position: 2, reason: 'bad' } }),
+    HEAD_SENTENCES.invalid);
+  // the latest event is too large to load: the hash of position 2 must not be shown as the latest
+  const large = await synthPage([item(1), item(2)], { total: 3, gaps: [3], verdict: { state: 'valid', checked: 3, position: null, reason: '' } });
+  await check(large, HEAD_SENTENCES.notLoaded);
+  // the chain changed during the read
+  await check(await synthPage([item(1), item(2), item(3)], { changed: true }), HEAD_SENTENCES.changed);
+  await check(await synthPage([item(1), item(2), item(3)], { verdict: { state: 'valid', checked: 4, position: null, reason: '' } }),
+    HEAD_SENTENCES.changed);
+  // the read stopped before the latest event
+  await check(await synthPage([item(1), item(2)], { total: 5, verdict: { state: 'valid', checked: 5, position: null, reason: '' } }),
+    HEAD_SENTENCES.notLoaded);
+  // a latest hash that is not 128 hex characters is not stated either
+  await check(await synthPage([item(1), item(2, { event_hash: 'abc' })]), HEAD_SENTENCES.notLoaded);
+  // an empty chain has no head box at all
+  const empty = await synthPage([], { verdict: { state: 'empty', checked: 0, position: null, reason: 'no events' } });
+  assert.equal(dataBlock(empty).head, null);
+  assert.equal(dataBlock(empty).headNote, null);
+  const e = runPage(empty);
+  assert.ok(!e.text.includes('Chain head'));
+  assert.ok(!appFallback(empty).includes('Chain head'));
+});
+
+test('90. chain head: the copy button uses the clipboard once with the exact statement; every failure selects the text', async () => {
+  const html = await synthPage([item(1), item(2)]);
+  const head = headOf(html);
+  // success: only the clipboard property of navigator is read
+  const reads = [];
+  const calls = [];
+  const navigator = new Proxy({ clipboard: { writeText: (t) => { calls.push(t); return Promise.resolve(); } } },
+    { get(target, key) { reads.push(String(key)); return target[key]; } });
+  const ok = runPage(html, { navigator });
+  ok.click('Copy the statement');
+  await flush();
+  assert.deepEqual(calls, [head]);
+  assert.ok(ok.text.includes('Copied.') && !ok.text.includes('Press Ctrl+C'));
+  assert.ok(reads.length > 0 && reads.every((k) => k === 'clipboard'), reads.join(','));
+  assert.ok(ok.nodes((n) => n.tag === 'span' && n.attrs.get('role') === 'status').length >= 1);
+  // failures: no clipboard, a clipboard without writeText, a throw, a rejection, a non-promise result
+  const failing = [undefined, {}, { clipboard: {} }, { clipboard: { writeText() { throw new Error('refused'); } } },
+    { clipboard: { writeText: () => Promise.reject(new Error('refused')) } }];
+  for (const nav of failing) {
+    const run = runPage(html, nav === undefined ? {} : { navigator: nav });
+    run.click('Copy the statement');
+    await flush();
+    const area = run.nodes((n) => n.tag === 'textarea')[0];
+    assert.equal(area.selected, true, 'the text is selected');
+    assert.ok(run.text.includes('Press Ctrl+C (Cmd+C on a Mac) to copy.') && !run.text.includes('Copied.'));
+  }
+  const sync = runPage(html, { navigator: { clipboard: { writeText: () => undefined } } });
+  sync.click('Copy the statement');
+  await flush();
+  assert.ok(sync.text.includes('Copied.'));
+  // no head, no button
+  const none = runPage(await synthPage([item(1)], { changed: true }));
+  assert.equal(none.nodes((n) => n.tag === 'button' && n.children.some((c) => c.text === 'Copy the statement')).length, 0);
+});
+
+test('91. keyboard focus: detail heading, back to the opener or the heading; no move on filters, paging or #e start', async () => {
+  const html = await synthPage(manyItems());
+  const run = runPage(html);
+  const headingOf = (n, text) => n && n.tag === 'h2' && n.children.some((c) => c.text === text);
+  assert.equal(run.log.focus.length, 0, 'nothing is focused when the page opens');
+  // filters and the text box do not move focus
+  run.set('f-text', 'plain', 'input');
+  run.set('f-order', 'old');
+  run.set('f-order', 'new');
+  run.set('f-text', '', 'input');
+  assert.equal(run.log.focus.length, 0);
+  // opening an event: the detail heading, which can take focus from a script but is not a tab stop
+  run.click('Details of #120');
+  assert.ok(headingOf(run.focused, 'Event #120') && run.focused.attrs.get('tabindex') === '-1');
+  // back: the button that opened it
+  run.click('Back to the list');
+  assert.equal(run.focused.tag, 'button');
+  assert.ok(run.focused.children.some((c) => c.text === 'Details of #120'));
+  assert.equal(run.focused, run.button('Details of #120'), 'the button of the list that is displayed now');
+  // paging keeps the focus on the paging button that was used
+  run.click('Next page');
+  assert.equal(run.focused, run.button('Next page'));
+  run.click('Previous page');
+  assert.equal(run.focused, run.button('Next page'), 'the first page: Previous is disabled, the focus goes to Next');
+  // the opener is not on the displayed page: the "Events" heading
+  run.set('f-type', '1'); // odd events only
+  run.click('Details of #119');
+  run.click('Next event (#120)'); // an even event: not in the filtered list
+  assert.ok(headingOf(run.focused, 'Event #120'));
+  run.click('Back to the list');
+  assert.ok(headingOf(run.focused, 'Events') && run.focused.attrs.get('tabindex') === '-1');
+  // a #e<N> address does not move focus; leaving the detail does
+  const start = runPage(html, { hash: '#e5' });
+  assert.equal(start.log.focus.length, 0);
+  start.click('Next event (#6)');
+  assert.ok(headingOf(start.focused, 'Event #6'));
+  // the index keeps the focus on its paging button too
+  const { html: h, data } = await reportModules();
+  const rows = Array.from({ length: 120 }, (_, i) => data.shapeRow(item(i + 1)));
+  const idx = runPage(h.buildIndexPage({ generatedAt: new Date(1700001000000), version: '9.9.9', notes: [], skipped: [],
+    withoutIdentity: 0, pages: {}, agents: [{ label: 'a', file: null, events: 120, last: 1, state: 'valid', checked: 120, rows }] }));
+  idx.click('Next page');
+  assert.equal(idx.focused, idx.button('Next page'));
+});
+
+test('92. --report --all: two folders with the same label give one page, one note, no empty file, no dangling link',
+  needsPython, LONG, async () => {
+    const home = newHome();
+    const env = envFor(home);
+    await withClient(env, async (c) => {
+      assert.equal((await stamp(c, 'dup-a', { n: 1 })).isError, false);
+      assert.equal((await stamp(c, 'dup-b', { n: 1 })).isError, false);
+      assert.equal((await stamp(c, 'other', { n: 1 })).isError, false);
+    });
+    writeMarker(home, 'dup-b', { ...readMarker(home, 'dup-b'), agent_id: 'dup-a' });
+    const run = spawnSync(process.execPath, [SERVER, '--report', '--all', '--no-open'],
+      { env, encoding: 'utf8', timeout: 300000 });
+    assert.equal(run.status, 0, run.stderr);
+    const files = reportFiles(home);
+    assert.equal(files.length, 3, 'the index and two pages');
+    for (const f of files) assert.ok(statSync(f).size > 0, `${f} is empty`);
+    const indexHtml = readFileSync(run.stdout.trim(), 'utf8');
+    const d = dataBlock(indexHtml);
+    assert.equal(d.agents.filter((a) => a.label === 'dup-a').length, 1);
+    assert.deepEqual(d.agents.map((a) => a.label).sort(), ['dup-a', 'other']);
+    assert.ok(d.notes.includes('1 agent folders with an already listed name were skipped.'), d.notes.join('|'));
+    const page = runPage(indexHtml);
+    assert.ok(page.text.includes('1 agent folders with an already listed name were skipped.'));
+    const names = files.map((f) => f.slice(Math.max(f.lastIndexOf('/'), f.lastIndexOf('\\')) + 1));
+    for (const h of page.hrefs) assert.ok(names.includes(h.split('#')[0]), `dangling link ${h}`);
+    for (const file of Object.values(d.pages)) assert.ok(names.includes(file));
+  });
 
 // ── real home untouched ─────────────────────────────────────────────────────
 after(() => {

@@ -147,11 +147,18 @@ async function runAll(noOpen: boolean, opts: ReportOptions): Promise<number> {
   const valid = listing.agents.filter((a) => AGENT_ID_RE.test(a.label));
   const skipped = listing.agents.filter((a) => !AGENT_ID_RE.test(a.label)).map((a) => visible(cutCodePoints(a.label, 64).text));
   valid.sort((a, b) => (b.last ?? -1) - (a.last ?? -1) || (a.label < b.label ? -1 : a.label > b.label ? 1 : 0));
-  const chosen = valid.slice(0, MAX_AGENT_PAGES);
+  // One entry per label: the one with the latest activity (the first when equal).
+  const seen = new Set<string>();
+  const unique = valid.filter((x) => (seen.has(x.label) ? false : (seen.add(x.label), true)));
+  const duplicates = valid.length - unique.length;
+  const chosen = unique.slice(0, MAX_AGENT_PAGES);
   const notes: string[] = [];
-  if (valid.length > chosen.length) {
+  if (duplicates > 0) {
+    notes.push(duplicates + ' agent folders with an already listed name were skipped.');
+  }
+  if (unique.length > chosen.length) {
     notes.push('Only the ' + MAX_AGENT_PAGES + ' agents with the most recent activity have a page; ' +
-      (valid.length - chosen.length) + ' more were left out.');
+      (unique.length - chosen.length) + ' more were left out.');
   }
 
   // 1. Read every agent first. Only agents that were read get a page.

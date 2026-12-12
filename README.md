@@ -141,7 +141,9 @@ for each event: hash, hash of the previous event, UTC time, payload, the client 
 session that the client process declared, and references to events of other identities (a link when
 the page of the other identity was written in the same run). An address ending in `#e<position>`
 opens that event. Without scripts, a plain summary is shown instead: verdict, facts, latest event
-hash and a table of the latest 100 events.
+hash and a table of the latest 100 events. A page whose chain is valid and fully loaded also shows a chain
+head statement (agent, cryptographic id, number of events, hash of the latest event, generation time)
+to copy and keep somewhere this machine's files cannot reach.
 
 **How a page is built.** One file, no network request, no external resource. It contains one script and
 one stylesheet, both fixed, and a Content-Security-Policy that allows exactly those two by hash and

@@ -88,6 +88,10 @@ border-radius:8px;padding:6px 8px;max-width:100%}
 .ctl input,.ctl select{width:100%}
 button{cursor:pointer;background:var(--code)}
 button:disabled{opacity:.55;cursor:default}
+textarea{display:block;width:100%;font:inherit;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,"Liberation Mono",monospace;
+font-size:.82rem;color:var(--ink);background:var(--code);border:1px solid var(--muted);border-radius:8px;padding:8px 10px;
+margin:0 0 10px;resize:vertical;overflow-wrap:anywhere;field-sizing:content}
+textarea:focus-visible{outline:3px solid var(--accent-ink);outline-offset:2px}
 .pager{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:0 0 18px}
 .detail{margin:0 0 18px}
 .detail .facts{margin:0 0 14px}
@@ -107,14 +111,16 @@ export const PAGE_SCRIPT = String.raw`'use strict';
   var CLASSES = new Set(['sub', 'facts', 'badge', 'bad', 'warn', 'big', 'small', 'note', 'rail', 'head',
     'pos', 'type', 'when', 'hashline', 'hash', 'trunc', 'box', 'tip', 'gap', 'filters', 'ctl', 'pager',
     'detail', 'tablewrap']);
+  var HEAD_ADVICE = 'Keep this statement somewhere this machine\'s files cannot reach: another disk, a synced folder, ' +
+    'a note. If the most recent events are ever deleted, the copy will show it. A copy is not an independent timestamp.';
   var ROLES = new Set(['status', 'alert']);
   var CONTROL_IDS = new Set(['f-text', 'f-type', 'f-client', 'f-session', 'f-from', 'f-to', 'f-order', 'f-agent']);
   var INPUT_TYPES = new Set(['text', 'date', 'button']);
   var FIXED_VALUES = new Set(['', 'new', 'old']);
-  var ARIA_LABELS = new Set(['Events', 'Agents', 'Filters', 'Pages']);
+  var ARIA_LABELS = new Set(['Events', 'Agents', 'Filters', 'Pages', 'Chain head statement']);
   var TAGS = new Set(['div', 'section', 'h1', 'h2', 'p', 'span', 'strong', 'dl', 'dt', 'dd', 'ul', 'ol', 'li',
     'pre', 'code', 'a', 'table', 'thead', 'tbody', 'tr', 'th', 'td', 'input', 'select', 'option', 'button',
-    'label']);
+    'label', 'textarea']);
   var SHOWN = 50;
   var TIMELINE = 500;
 
@@ -148,6 +154,10 @@ export const PAGE_SCRIPT = String.raw`'use strict';
       ok = INPUT_TYPES.has(value);
     } else if (name === 'value') {
       ok = FIXED_VALUES.has(value) || IDX_RE.test(value);
+    } else if (name === 'readonly') {
+      ok = value === '';
+    } else if (name === 'rows') {
+      ok = value === '14';
     } else if (name === 'role') {
       ok = ROLES.has(value);
     } else if (name === 'tabindex') {
@@ -174,6 +184,10 @@ export const PAGE_SCRIPT = String.raw`'use strict';
     var node = document.createElement('pre');
     node.appendChild(document.createTextNode(vis(text, true)));
     return node;
+  }
+
+  function focusNode(node) {
+    if (node && typeof node.focus === 'function') node.focus();
   }
 
   function setHidden(node, flag) {
@@ -286,12 +300,52 @@ export const PAGE_SCRIPT = String.raw`'use strict';
     return field('Order', 'f-order', n);
   }
 
+  /* The page buttons are drawn again with the list; keep the focus on the button that was used. */
+  var pagerNow = null;
   function pager(current, pages, onGo) {
-    var prev = button('Previous page', function () { onGo(current - 1); });
-    var next = button('Next page', function () { onGo(current + 1); });
+    var prev = button('Previous page', function () { onGo(current - 1, 'prev'); });
+    var next = button('Next page', function () { onGo(current + 1, 'next'); });
     prev.disabled = current <= 0;
     next.disabled = current >= pages - 1;
+    pagerNow = { prev: prev, next: next };
     return el('div', 'pager', [prev, el('span', null, ['Page ' + (current + 1) + ' of ' + pages]), next]);
+  }
+  function keepPagerFocus(which) {
+    if (!pagerNow) return;
+    var wanted = which === 'next' ? pagerNow.next : pagerNow.prev;
+    var other = which === 'next' ? pagerNow.prev : pagerNow.next;
+    focusNode(wanted.disabled ? other : wanted);
+  }
+
+  function copyHead(box, text) {
+    var area = el('textarea');
+    attr(area, 'readonly', '');
+    attr(area, 'rows', '14');
+    attr(area, 'aria-label', 'Chain head statement');
+    area.appendChild(document.createTextNode(text));
+    var status = el('span');
+    attr(status, 'role', 'status');
+    var clip = typeof navigator === 'object' && navigator ? navigator.clipboard : null;
+    function selectInstead() {
+      try { area.select(); } catch (e) { /* nothing to select */ }
+      status.textContent = 'Press Ctrl+C (Cmd+C on a Mac) to copy.';
+    }
+    var copy = button('Copy the statement', function () {
+      try {
+        if (clip && typeof clip.writeText === 'function') {
+          var done = navigator.clipboard.writeText(text);
+          if (done && typeof done.then === 'function') {
+            done.then(function () { status.textContent = 'Copied.'; }, selectInstead);
+          } else {
+            status.textContent = 'Copied.';
+          }
+          return;
+        }
+      } catch (e) { /* use the selection below */ }
+      selectInstead();
+    });
+    box.push(area);
+    box.push(el('div', 'pager', [copy, status]));
   }
 
   function dayStart(text) {
@@ -317,6 +371,7 @@ export const PAGE_SCRIPT = String.raw`'use strict';
       (row.cv === undefined ? '' : ' ' + row.cv) + (row.s === undefined ? '' : ', session ' + row.s);
   }
 
+  var openers = new Map();
   function card(row, byPos, onOpen) {
     var kids = [
       el('div', 'head', [
@@ -336,13 +391,15 @@ export const PAGE_SCRIPT = String.raw`'use strict';
     }
     kids.push(pre(row.x));
     if (row.xt > 0) kids.push(el('p', 'trunc', ['truncated, ' + row.xt + ' more characters, see the export']));
-    kids.push(button('Details of #' + row.p, function () { onOpen(row.p); }));
+    var opener = button('Details of #' + row.p, function () { onOpen(row.p); });
+    openers.set(row.p, opener);
+    kids.push(opener);
     var li = el('li', null, kids);
     attr(li, 'id', 'e' + row.p);
     return li;
   }
 
-  function detailView(row, byPos, gaps, onOpen, onBack) {
+  function detailView(row, byPos, gaps, onOpen, onBack, holder) {
     var facts = [
       el('dt', null, ['Position']), el('dd', null, [String(row.p)]),
       el('dt', null, ['Event hash']), el('dd', null, [el('code', null, [row.h])]),
@@ -353,7 +410,10 @@ export const PAGE_SCRIPT = String.raw`'use strict';
     if (row.c !== undefined) facts.push(el('dt', null, ['Client']), el('dd', null, [row.c]));
     if (row.cv !== undefined) facts.push(el('dt', null, ['Client version']), el('dd', null, [row.cv]));
     if (row.s !== undefined) facts.push(el('dt', null, ['Session']), el('dd', null, [row.s]));
-    var kids = [el('h2', null, ['Event #' + row.p]), el('dl', 'facts', facts)];
+    var title = el('h2', null, ['Event #' + row.p]);
+    attr(title, 'tabindex', '-1');
+    holder.heading = title;
+    var kids = [title, el('dl', 'facts', facts)];
     if (row.c !== undefined || row.s !== undefined) {
       kids.push(el('p', 'note', ['Client name, version and session are declared by the client process: they are ' +
         'signed with the event, but not authenticated.']));
@@ -473,6 +533,8 @@ export const PAGE_SCRIPT = String.raw`'use strict';
     var listBox = el('div');
     var detailBox = el('div', 'detail');
     var heading = el('h2', null, ['Events']);
+    attr(heading, 'tabindex', '-1');
+    var detailHolder = { heading: null };
 
     function redrawList() { f.page = 0; drawList(); }
     var filters = el('div', 'filters', [
@@ -490,18 +552,21 @@ export const PAGE_SCRIPT = String.raw`'use strict';
     attr(filters, 'aria-label', 'Filters');
     controlsBox.appendChild(filters);
 
-    function open(p) { f.sel = p; f.note = ''; draw(); }
+    function open(p) { f.sel = p; f.note = ''; draw(); focusNode(detailHolder.heading); }
     function back() {
       var list = ordered();
+      var was = f.sel;
       for (var i = 0; i < list.length; i++) {
         if (list[i].p === f.sel) { f.page = Math.floor(i / SHOWN); break; }
       }
       f.sel = null;
       draw();
+      focusNode(openers.has(was) ? openers.get(was) : heading);
     }
 
     function drawList() {
       listBox.textContent = '';
+      openers.clear();
       var list = ordered();
       var pages = Math.max(1, Math.ceil(list.length / SHOWN));
       if (f.page >= pages) f.page = pages - 1;
@@ -517,7 +582,7 @@ export const PAGE_SCRIPT = String.raw`'use strict';
       var ol = el('ol', 'rail', items);
       attr(ol, 'aria-label', 'Events');
       listBox.appendChild(ol);
-      listBox.appendChild(pager(f.page, pages, function (n) { f.page = n; drawList(); }));
+      listBox.appendChild(pager(f.page, pages, function (n, which) { f.page = n; drawList(); keepPagerFocus(which); }));
     }
 
     function draw() {
@@ -528,7 +593,7 @@ export const PAGE_SCRIPT = String.raw`'use strict';
       setHidden(detailBox, !detail);
       detailBox.textContent = '';
       if (detail) {
-        detailBox.appendChild(detailView(byPos.get(f.sel), byPos, gaps, open, back));
+        detailBox.appendChild(detailView(byPos.get(f.sel), byPos, gaps, open, back, detailHolder));
       } else {
         drawList();
       }
@@ -549,11 +614,14 @@ export const PAGE_SCRIPT = String.raw`'use strict';
     out.push(listBox);
     out.push(detailBox);
     draw();
-    var tip = rows[rows.length - 1].h;
-    out.push(el('section', 'box tip', [el('h2', null, ['Latest event hash']),
-      el('p', null, [el('code', null, [tip])]),
-      el('p', null, ['Publish this hash somewhere you do not control to fix a date and to expose any later ' +
-        'cut of the chain.'])]));
+    var headKids = [el('h2', null, ['Chain head'])];
+    if (typeof data.head === 'string') {
+      copyHead(headKids, data.head);
+    } else if (typeof data.headNote === 'string') {
+      headKids.push(el('p', null, [data.headNote]));
+    }
+    headKids.push(el('p', null, [HEAD_ADVICE]));
+    out.push(el('section', 'box tip', headKids));
     out.push(el('section', 'box', [el('h2', null, ['What this page does and does not prove']),
       el('p', null, ['A valid chain shows that no event was changed, and that none was inserted or removed ' +
         'from the middle.']),
@@ -631,7 +699,7 @@ export const PAGE_SCRIPT = String.raw`'use strict';
       var ol = el('ol', 'rail', items);
       attr(ol, 'aria-label', 'Events');
       listBox.appendChild(ol);
-      listBox.appendChild(pager(g.page, pages, function (n) { g.page = n; drawTimeline(); }));
+      listBox.appendChild(pager(g.page, pages, function (n, which) { g.page = n; drawTimeline(); keepPagerFocus(which); }));
     }
     var filters = el('div', 'filters', [
       selectField('Client', 'f-client', 'All clients', distinct(timeline, function (r) { return r.c; }),
