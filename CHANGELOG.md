@@ -45,6 +45,7 @@ All notable changes to the PiQrypt MCP Server will be documented in this file.
   `smithery.json` is the one the server answers
 - `SKILL.md`, `llms.txt` and the instruction profiles brought up to date; the `dev` profile names its
   example payload key `links`
+- Node.js 20 or later is now required (it was 18 or later). The tests run on Node.js 20 and 22.
 
 ### Security
 - Private keys of new agents are encrypted at rest with scrypt and AES-256-GCM
@@ -58,6 +59,8 @@ All notable changes to the PiQrypt MCP Server will be documented in this file.
 - Agents created by earlier versions keep unencrypted keys until you run `--protect`.
 - 1.7.0 and earlier cannot open an agent protected by the keystore, unless `PIQRYPT_KEY_PASSPHRASE`
   is set to the stored secret.
+- Node.js 20 or later is required. On Node.js 18, npm only prints a warning, but this version is not
+  tested there.
 
 ## [1.7.0] - 2026-12-08
 

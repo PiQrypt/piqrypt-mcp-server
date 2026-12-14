@@ -1,6 +1,6 @@
 {
     "name": "@piqrypt/mcp-server",
-    "version": "1.7.0",
+    "version": "1.8.0",
     "description": "Tamper-evident audit trail for AI assistants over MCP: each event is signed (Ed25519 + ML-DSA-65) and chained by hash. Local keys, no account, free, MIT.",
     "main": "dist/index.js",
     "bin": {
@@ -57,7 +57,7 @@
         "typescript": "^5.3.3"
     },
     "engines": {
-        "node": ">=18.0.0"
+        "node": ">=20.0.0"
     },
     "repository": {
         "type": "git",

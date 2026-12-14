@@ -184,7 +184,7 @@
     }
   ],
   "requirements": {
-    "runtime": ["node>=18", "python>=3.9"],
+    "runtime": ["node>=20", "python>=3.9"],
     "packages": ["aiss-standard"]
   },
   "install": {

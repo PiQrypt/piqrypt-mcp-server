@@ -68,4 +68,4 @@ Ready-made instruction profiles: https://github.com/PiQrypt/piqrypt-mcp-server/t
 ```
 npx -y @piqrypt/mcp-server@latest
 ```
-Node.js 18+ and Python 3.9+. Standard: https://aiss-standard.org
+Node.js 20+ and Python 3.9+. Standard: https://aiss-standard.org

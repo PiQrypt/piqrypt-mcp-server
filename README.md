@@ -48,7 +48,7 @@ verifies it, and you can export it as a file for a client, a colleague or an aud
 
 ### 1. Check Node.js and Python
 
-You need **Node.js 18 or later** and **Python 3.9 or later**. Open a terminal and run these two
+You need **Node.js 20 or later** and **Python 3.9 or later**. Open a terminal and run these two
 commands. Each must print a version number.
 
 ```bash
