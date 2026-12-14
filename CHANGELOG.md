@@ -2,7 +2,7 @@
 
 All notable changes to the PiQrypt MCP Server will be documented in this file.
 
-## [Unreleased]
+## [1.8.0] - 2026-12-14
 
 ### Added
 - `--protect <agent_id>` encrypts the keys of an existing agent in place
@@ -251,6 +251,3 @@ All notable changes to the PiQrypt MCP Server will be documented in this file.
 - n8n Marketplace: submission in progress
 
 ---
-
-## [Unreleased]
-
