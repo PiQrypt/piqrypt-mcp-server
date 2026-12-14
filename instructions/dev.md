@@ -17,7 +17,7 @@ PARAMETERS (edit these)
 
 RULES
 1. Before an action in IRREVERSIBLE, call `piqrypt_stamp_event` with `agent_id` = AGENT_ID (leave `previous_hash` out: several sessions may write to this agent, and the server chains for you; pass `compact` true, so that the answer leaves out the 5 KB signed event, which stays retrievable with `piqrypt_search_events`) and a payload like:
-   `{"event_type":"decision","summary":"<what you are about to do>","reason":"<why, and who approved>","refs":["<branch, PR, ticket, file names>"]}`
+   `{"event_type":"decision","summary":"<what you are about to do>","reason":"<why, and who approved>","links":["<branch, PR, ticket, file names>"]}`
    Proceed only if the call returned an `event_hash`. If it failed, stop, say so, and wait for the user.
 2. After the action, call it again with
    `{"event_type":"result","decision_hash":"<event_hash of the decision event>","outcome":"success|failure|partial","summary":"<what happened>"}`.

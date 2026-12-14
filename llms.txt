@@ -1,12 +1,12 @@
 # PiQrypt MCP Server
-A tamper-evident logbook for AI assistants: MCP server that records decisions and actions as
-signed, hash-chained events. Hybrid Ed25519 + ML-DSA-65 signatures (AISS-2.1), local keys, open
-standard, free.
+A tamper-evident audit trail for AI assistants: an MCP server that records decisions and actions as
+signed, hash-chained events. Hybrid Ed25519 + ML-DSA-65 signatures (AISS-2.1), keys kept on your
+machine (encrypted at rest for new agents), open standard, free, no account, MIT.
 
 Tools:
-  piqrypt_stamp_event    - sign an event and chain it to the previous one
+  piqrypt_stamp_event    - sign an event and chain it to the previous one (optional: agent_id, previous_hash, refs, compact)
   piqrypt_verify_chain   - verify an agent's chain (signatures, links, identity)
-  piqrypt_search_events  - search the log, newest first
+  piqrypt_search_events  - search the log, newest first (filters: agent_id, event_type, contains, time range, session, client; paging with offset)
   piqrypt_export_audit   - export events, public keys and a verification summary to a JSON file
 
 Install (npm):
@@ -16,13 +16,29 @@ Requires Node.js 18+ and Python 3.9+. The first call prepares a private Python e
 (aiss-standard); to do it ahead of time:
   npx -y @piqrypt/mcp-server@latest --setup
 
-View a log as a page:
-  npx -y @piqrypt/mcp-server@latest --report <agent_id>
+Client configuration (JSON form; a client that uses a TOML file takes the same command and arguments):
+  {"mcpServers": {"piqrypt": {"command": "npx", "args": ["-y", "@piqrypt/mcp-server@latest"]}}}
 
-Keys are stored under ~/.aiss, encrypted; the secret is kept in the OS keystore or in PIQRYPT_KEY_PASSPHRASE.
+Notes for assistants:
+  - Leave previous_hash out: the server chains for you, even when several sessions write to one agent.
+  - Leave agent_id out unless the user names an agent.
+  - Pass compact true for a short answer.
+  - A payload is a JSON object of at most 256 KiB; put an event_type in it (decision, result,
+    publication, milestone): searches filter on it.
+  - verify_chain needs only agent_id. When agent_id was left out, the stamp answer returns the
+    default agent's name: use it for verify and export.
+  - Never put secrets or personal data in a payload.
+
+View a log as a page (run in a terminal):
+  npx -y @piqrypt/mcp-server@latest --report <agent_id>
+  npx -y @piqrypt/mcp-server@latest --report --all
+
+Keys are stored under ~/.aiss. The keys of new agents are encrypted at rest; the secret is kept in the OS keystore or in PIQRYPT_KEY_PASSPHRASE.
 Encrypt the keys of an older agent with: npx -y @piqrypt/mcp-server --protect <agent_id>
+Back up: copy the whole ~/.aiss folder and keep its secret apart (--backup-secret <agent_id>, terminal only).
 A valid chain shows that no event was changed, inserted or removed from the middle. It does not
-prove the time (machine clock), who holds the keys, or that the latest events are all present.
+prove the time (machine clock), who holds the keys, or that the latest events are all present: keep
+the chain head somewhere else (the report page shows it when the chain is valid).
 
 Instruction profiles (when to sign, what never to store):
   https://github.com/PiQrypt/piqrypt-mcp-server/tree/main/instructions

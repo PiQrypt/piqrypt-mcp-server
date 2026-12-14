@@ -2,6 +2,63 @@
 
 All notable changes to the PiQrypt MCP Server will be documented in this file.
 
+## [Unreleased]
+
+### Added
+- `--protect <agent_id>` encrypts the keys of an existing agent in place
+- `--backup-secret <agent_id>` and `--restore-secret <agent_id>`, for an interactive terminal only:
+  print the keystore secret of an agent once, and store a saved secret in another machine's keystore
+- `key_source` (`env`, `os-keystore` or `none`) in stamp answers
+- `agent_id` can be omitted when stamping: the event goes to a default agent of the calling client,
+  `default-<client name>`
+- Every new event carries a reserved, signed `_mcp` key: client name and version as the client
+  declared them, and a session id (`PIQRYPT_SESSION_ID`, or the variable named by
+  `PIQRYPT_SESSION_ENV`, or a random id per server process). These values are not authenticated.
+- Cross references: `piqrypt_stamp_event` accepts `refs`, up to 8 events of other agents of the same
+  store, each checked before anything is written
+- `compact` option of `piqrypt_stamp_event`: leaves the signed event out of the answer
+- `piqrypt_search_events`: filters `session` and `client`; paging with `offset`, and `next_offset` in
+  the answer; a single result larger than the answer cap is left out with a note
+- `--report --all`: one page per agent (the 50 most recently active) and an index page with their
+  verdicts and a merged timeline of the latest events
+- Report page: filters, paging, a detail view for each event, links between identities, readable
+  event text, a summary by type, client and session, and a chain head statement to copy and keep
+- Report page without scripts: a plain view with the text of the latest events
+- README: quick start in three steps, and a section on backing up and anchoring the chain
+- `SECURITY.md`: how to report a vulnerability
+- `server.json` lists the environment variables; `package.json` has a homepage, a bug tracker and
+  more keywords
+
+### Changed
+- A new agent now gets encrypted keys by default. The secret comes from `PIQRYPT_KEY_PASSPHRASE` when
+  set (8 characters or more), otherwise from a random secret kept in the OS keystore. When neither is
+  available the agent is refused, unless `PIQRYPT_UNSAFE_ALLOW_CLEAR_KEYS=1`.
+- The dedicated Python environment also installs `keyring`; `--setup` says whether the OS keystore is
+  available
+- New events carry the `_mcp` key in their payload, and a payload that already contains `_mcp` is
+  refused. Events recorded earlier verify as before.
+- Existing tool parameters keep their defaults
+- The report page has a new, light layout with a logo. It now runs one fixed script, and its security
+  policy allows that script and the stylesheet by hash, and images only as `data:` URIs.
+- A single report reads up to 5000 events per agent; `--all` reads up to 1000 per agent
+- Descriptions in `package.json`, `server.json` and `smithery.json` rewritten; the tool list in
+  `smithery.json` is the one the server answers
+- `SKILL.md`, `llms.txt` and the instruction profiles brought up to date; the `dev` profile names its
+  example payload key `links`
+
+### Security
+- Private keys of new agents are encrypted at rest with scrypt and AES-256-GCM
+- `@modelcontextprotocol/sdk` moved from `^0.5.0` to `^1.32.2`, and `zod` `^4.6.6` is a direct
+  dependency
+
+### Upgrade notes
+- After upgrading from 1.7.0, run `npx -y @piqrypt/mcp-server --setup` once so that `keyring` is
+  installed in the dedicated environment. Until then a new agent is refused unless
+  `PIQRYPT_KEY_PASSPHRASE` is set.
+- Agents created by earlier versions keep unencrypted keys until you run `--protect`.
+- 1.7.0 and earlier cannot open an agent protected by the keystore, unless `PIQRYPT_KEY_PASSPHRASE`
+  is set to the stored secret.
+
 ## [1.7.0] - 2026-12-08
 
 ### Added

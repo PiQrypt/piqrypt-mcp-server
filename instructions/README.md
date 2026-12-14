@@ -44,6 +44,9 @@ and your assistant starts keeping a verifiable logbook.
 - **Ask for a compact answer:** pass `compact` true when signing. The answer then leaves out the
   signed event (about 5 KB); the event is still stored and can be found again with
   `piqrypt_search_events`.
+- **Link events of different agents:** when a decision rests on an event recorded under another
+  `agent_id`, pass `refs` (up to 8 items `{"agent_id": ..., "event_hash": ...}`) with the full event
+  hash that an earlier call returned. The server checks every reference before it writes anything.
 - **Never invent a hash.** A language model cannot compute one reliably. Hash a file only with a
   tool that really computes it; otherwise store names and descriptions.
 - **Answer from the log, not from memory.** "What did you do?" means search, then verify.
@@ -62,9 +65,14 @@ frameworks and a policy layer (TrustGate) for this.
 
 Two cheap habits make a log much harder to dispute:
 
-- **Publish the hash of your latest event** from time to time somewhere you do not control (a
-  public post, a repository). It fixes a date, and it exposes any later cut of the chain.
-- **Publish the agent's public identity** (it is in every export) in your profile or repository,
-  so that your keys are tied to you before you need them to be.
+- **Keep the chain head elsewhere:** the agent, its cryptographic id, the number of events, the
+  hash of the latest event and the date, on another disk, a synced folder or a note. If the most
+  recent events are ever deleted, the copy will show it. The report page of an agent
+  (`--report <agent_id>`) shows it in a box ready to copy; see
+  [Back up and anchor your chain](../README.md#back-up-and-anchor-your-chain).
+- **Publish the hash of your latest event** from time to time somewhere you do not control (a public
+  post, a repository), if you want to fix a date: it then existed at least at that date.
+- **Publish the agent's public identity** (it is in every export) in your profile or repository, so
+  that your keys are tied to you before you need them to be.
 
 Improvements and new profiles are welcome as pull requests.
