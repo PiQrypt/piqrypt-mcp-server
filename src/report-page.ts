@@ -752,6 +752,7 @@ export const PAGE_SCRIPT = String.raw`'use strict';
         var anchor = file ? link(label, file, '#e' + row.p) : null;
         var kids = [el('div', 'head', [el('span', 'pos', [anchor || label]), typeLabel(row),
           el('span', 'when', [utc(row.t)])])];
+        if (typeof row.x === 'string' && row.x !== '') kids.push(pre(row.x, 'txt'));
         if (row.c !== undefined || row.s !== undefined) {
           kids.push(el('p', 'hashline', ['declared by the client process: ' +
             (row.c === undefined ? 'unknown client' : row.c) + (row.s === undefined ? '' : ', session ' + row.s)]));

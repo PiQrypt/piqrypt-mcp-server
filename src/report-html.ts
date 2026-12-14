@@ -36,6 +36,89 @@ function visibleKeepingNewlines(value: string): string {
   return value.split('\n').map(visible).join('\n');
 }
 
+/**
+ * The payload as plain lines, "key: value", for the views built at generation. It gives, character
+ * for character, what readable() in PAGE_SCRIPT (report-page.ts) gives for the same row.x: the two
+ * functions are written in the same order so that they can be compared side by side. A payload that
+ * was cut is no longer JSON: it is then returned as it is. Keys and values are only ever read.
+ */
+export function readableText(x: string): string {
+  const raw = visibleKeepingNewlines(String(x));
+  let value: unknown;
+  try {
+    value = JSON.parse(x);
+  } catch {
+    return raw;
+  }
+  const isBox = (v: unknown): v is object => v !== null && typeof v === 'object';
+  const emptyText = (v: object) => (Array.isArray(v) ? '[]' : '{}');
+  const scalar = (v: unknown): string => {
+    if (typeof v === 'string') return v === '' ? '(empty)' : visibleKeepingNewlines(v.split('\r\n').join('\n'));
+    return String(v);
+  };
+  const indent = (text: string) => text.split('\n').map((line) => '  ' + line).join('\n');
+  const entry = (label: string, v: unknown, depth: number): string => {
+    if (isBox(v)) {
+      if (!Object.keys(v).length) return label + ' ' + emptyText(v);
+      if (depth >= 6) return label + ' ' + visibleKeepingNewlines(Array.from(JSON.stringify(v)).slice(0, 200).join(''));
+      return label + '\n' + indent(block(v, depth + 1));
+    }
+    return label + ' ' + scalar(v).split('\n').join('\n  ');
+  };
+  const block = (v: object, depth: number): string => {
+    const lines: string[] = [];
+    if (Array.isArray(v)) {
+      v.forEach((item) => { lines.push(entry('-', item, depth)); });
+    } else {
+      Object.keys(v).forEach((key) => {
+        lines.push(entry(visibleKeepingNewlines(key) + ':', (v as Record<string, unknown>)[key], depth));
+      });
+    }
+    return lines.join('\n');
+  };
+  try {
+    if (!isBox(value)) return scalar(value);
+    return Object.keys(value).length ? block(value, 1) : emptyText(value);
+  } catch {
+    return raw;
+  }
+}
+
+/** The first 3 lines of the readable text, at most 200 code points; " ..." says something was left out. */
+function extractOf(x: string): string {
+  const lines = readableText(x).split('\n');
+  const cut = cutCodePoints(lines.slice(0, 3).join('\n'), 200);
+  return lines.length > 3 || cut.removed > 0 ? `${cut.text} ...` : cut.text;
+}
+
+/*
+ * The plain views use the markup and classes of a live card. An HTML parser drops one line feed
+ * right after <pre>, so one is written there: a text that starts with a line feed keeps it.
+ */
+function plainHead(position: string, type: string | null, t: unknown): string {
+  return `<div class="head"><span class="pos">${position}</span> <span class="type">${esc(visible(type ?? 'event'))}</span> ` +
+    `<span class="when">${esc(utc(t))}</span></div>`;
+}
+
+function plainText(text: string): string {
+  return `<pre class="txt">\n${esc(visibleKeepingNewlines(text))}</pre>`;
+}
+
+function plainCard(r: Row): string {
+  const parts = [
+    plainHead(`#${esc(r.p)}`, r.y, r.t),
+    plainText(readableText(r.x)),
+    `<p class="hashline">hash <code>${esc(visible(r.h.slice(0, 12)))}</code></p>`,
+  ];
+  if (r.c !== undefined || r.s !== undefined) {
+    const declared = 'declared by the client process: ' + (r.c === undefined ? 'unknown client' : r.c) +
+      (r.cv === undefined ? '' : ` ${r.cv}`) + (r.s === undefined ? '' : `, session ${r.s}`);
+    parts.push(`<p class="hashline">${esc(visible(declared))}</p>`);
+  }
+  if (r.xt > 0) parts.push(`<p class="trunc">truncated, ${esc(r.xt)} more characters, see the export</p>`);
+  return `<li>${parts.join('\n')}</li>`;
+}
+
 function sha256Base64(text: string): string {
   return createHash('sha256').update(text, 'utf8').digest('base64');
 }
@@ -200,9 +283,7 @@ export function buildAgentPage(a: AgentPageInput): string {
     pages: a.pages,
     own: a.own,
   };
-  const latest = rows.slice(-100).reverse().map((r) =>
-    `<tr><td>${esc(r.p)}</td><td>${esc(utc(r.t))}</td><td>${esc(visible(r.y ?? 'event'))}</td>` +
-    `<td>${esc(visible(r.c ?? ''))}</td><td><code>${esc(visible(r.h.slice(0, 12)))}</code></td></tr>`).join('\n');
+  const latest = rows.slice(-100).reverse().map(plainCard).join('\n');
   const fallback = `
 <h1>Event log of ${esc(visible(a.label))}</h1>
 <p>This is the plain summary of the page. With scripts enabled it also offers filters and the detail of each event.</p>
@@ -216,12 +297,9 @@ export function buildAgentPage(a: AgentPageInput): string {
 <p>Verified when this page was generated, with the agent's public keys. This page does not check the signatures again.</p>
 ${notes.map((n) => `<p>${esc(visible(n))}</p>`).join('\n')}
 ${rows.length ? `<h2>Latest events (newest first, at most 100)</h2>
-<table>
-<thead><tr><th>Position</th><th>UTC time</th><th>Type</th><th>Client</th><th>Hash (first 12)</th></tr></thead>
-<tbody>
+<ol class="rail">
 ${latest}
-</tbody>
-</table>
+</ol>
 <h2>Chain head</h2>
 ${head !== null ? `<pre>${esc(visibleKeepingNewlines(head))}</pre>` : headNote !== null ? `<p>${esc(headNote)}</p>` : ''}
 <p>${esc(HEAD_ADVICE)}</p>` : '<p>No events were found in this store for this agent.</p>'}
@@ -249,16 +327,20 @@ export function buildIndexPage(args: {
   pages: Record<string, string>;
 }): string {
   const timeline: Array<Record<string, unknown>> = [];
+  const texts = new Map<Record<string, unknown>, string>(); // item -> its row.x, for the extract
   for (const agent of args.agents) {
     for (const row of agent.rows) {
       const item: Record<string, unknown> = { a: agent.label, p: row.p, t: row.t, y: row.y, r: row.r };
       if (row.c !== undefined) item.c = row.c;
       if (row.s !== undefined) item.s = row.s;
       timeline.push(item);
+      texts.set(item, row.x);
     }
   }
   timeline.sort((x, y) => ((y.t as number | null) ?? 0) - ((x.t as number | null) ?? 0)
     || (y.p as number) - (x.p as number));
+  const listed = timeline.slice(0, 500);
+  for (const item of listed) item.x = extractOf(texts.get(item) as string);
   const data = {
     v: 1,
     kind: 'index',
@@ -269,7 +351,7 @@ export function buildIndexPage(args: {
     })),
     skipped: args.skipped.map((s) => cutCodePoints(s, 600).text),
     withoutIdentity: args.withoutIdentity,
-    timeline: timeline.slice(0, 500),
+    timeline: listed,
     notes: args.notes,
     pages: args.pages,
   };
@@ -279,13 +361,21 @@ export function buildIndexPage(args: {
     const shown = a.file ? `<a href="${esc(a.file)}">${name}</a>` : name;
     return `<li>${shown}: ${esc(a.events)} events, ${esc(verdict)}</li>`;
   }).join('\n');
+  const latest = listed.slice(0, 20).map((item) => {
+    const head = plainHead(esc(visible(`${item.a} #${item.p}`)), item.y as string | null, item.t);
+    return `<li>${head}\n${plainText(item.x as string)}</li>`;
+  }).join('\n');
   const fallback = `
 <h1>Event logs of this store</h1>
-<p>This page needs scripts to show the timeline. The agents are listed below.</p>
+<p>This is the plain summary of the page. With scripts enabled it also offers filters and links to each event.</p>
 ${args.notes.map((n) => `<p>${esc(visible(n))}</p>`).join('\n')}
 <ul>
 ${list}
 </ul>
+${listed.length ? `<h2>Latest events (newest first, at most 20)</h2>
+<ol class="rail">
+${latest}
+</ol>` : ''}
 `;
   return pageHtml('Event logs of this store', data, fallback);
 }

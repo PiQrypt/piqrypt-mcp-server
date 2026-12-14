@@ -3855,12 +3855,12 @@ test('86. report fallback: inside the container, 100 latest events as a table, e
   const html = await synthPage(items, { label: 'a<b>' });
   const fb = appFallback(html);
   assert.ok(!/<noscript/.test(html));
-  assert.equal([...fb.matchAll(/<tr><td>/g)].length, 100);
-  assert.ok(fb.indexOf('<td>150</td>') < fb.indexOf('<td>149</td>'), 'newest first');
-  assert.ok(!fb.includes('<td>50</td>') && fb.includes('<td>51</td>'));
-  assert.ok(fb.includes(HASH(150).slice(0, 12)) && fb.includes(HASH(150)), 'short hashes in the table, the full tip hash below');
+  assert.equal([...fb.matchAll(/<li>/g)].length, 100);
+  assert.ok(fb.indexOf('>#150<') < fb.indexOf('>#149<'), 'newest first');
+  assert.ok(!fb.includes('>#50<') && fb.includes('>#51<'));
+  assert.ok(fb.includes(HASH(150).slice(0, 12)) && fb.includes(HASH(150)), 'short hashes in the list, the full tip hash below');
   assert.ok(fb.includes('Chain valid: 150 events checked'));
-  assert.ok(fb.includes('&lt;/td&gt;&lt;img src=x&gt;') && fb.includes('&lt;b&gt;c&lt;/b&gt;'));
+  assert.ok(fb.includes('&lt;/td&gt;&lt;img src=x&gt;') && fb.includes('&lt;b&gt;c&lt;/b&gt;'), 'type and client are escaped');
   assert.ok(!fb.includes('<img') && !/<script/i.test(fb) && !fb.includes('<b>'));
   // the script clears the fallback only after it built the page; unreadable data leaves it alone
   const run = runPage(html);
@@ -4163,28 +4163,29 @@ test('96. report page: green is used by the verdict only, and no accent colour i
   assert.ok(!page.PAGE_CSS.includes('--accent'));
 });
 
+const READABLE_CASES = [
+  [{ a: 'x', n: 2 }, 'a: x\nn: 2'],
+  [{ o: { k: 'v', p: { q: 1 } }, z: {} }, 'o:\n  k: v\n  p:\n    q: 1\nz: {}'],
+  [{ list: [1, 'two', null], none: [] }, 'list:\n  - 1\n  - two\n  - null\nnone: []'],
+  [{ items: [{ a: 1, b: 2 }, [3], {}] }, 'items:\n  -\n    a: 1\n    b: 2\n  -\n    - 3\n  - {}'],
+  [{ o: { t: 'one\ntwo' } }, 'o:\n  t: one\n    two'],
+  [{ e: '' }, 'e: (empty)'],
+  [{ t: 'first\r\nsecond\r\nthird' }, 't: first\n  second\n  third'],
+  [{ t: 'a\rb' }, 't: a\\u{D}b'],
+  [{ t: 'a\tb' }, 't: a\\u{9}b'],
+  [{ n: null, t: true, f: false, num: -1.5 }, 'n: null\nt: true\nf: false\nnum: -1.5'],
+  ['hello\nworld', 'hello\nworld'],
+  [[1, { a: 2 }], '- 1\n-\n  a: 2'],
+  [42, '42'],
+  [{}, '{}'],
+  [{ a: { b: { c: { d: { e: { f: { g: { h: 1 } } } } } } } },
+    'a:\n  b:\n    c:\n      d:\n        e:\n          f: {"g":{"h":1}}'],
+  [JSON.parse('{"__proto__":{"x":1},"constructor":"c","</script>":"a\\u0007b\\u202ec\\td"}'),
+    '__proto__:\n  x: 1\nconstructor: c\n</script>: a\\u{7}b\\u{202E}c\\u{9}d'],
+];
+
 test('97. report page: the payload as readable lines, exactly', async () => {
-  const cases = [
-    [{ a: 'x', n: 2 }, 'a: x\nn: 2'],
-    [{ o: { k: 'v', p: { q: 1 } }, z: {} }, 'o:\n  k: v\n  p:\n    q: 1\nz: {}'],
-    [{ list: [1, 'two', null], none: [] }, 'list:\n  - 1\n  - two\n  - null\nnone: []'],
-    [{ items: [{ a: 1, b: 2 }, [3], {}] }, 'items:\n  -\n    a: 1\n    b: 2\n  -\n    - 3\n  - {}'],
-    [{ o: { t: 'one\ntwo' } }, 'o:\n  t: one\n    two'],
-    [{ e: '' }, 'e: (empty)'],
-    [{ t: 'first\r\nsecond\r\nthird' }, 't: first\n  second\n  third'],
-    [{ t: 'a\rb' }, 't: a\\u{D}b'],
-    [{ t: 'a\tb' }, 't: a\\u{9}b'],
-    [{ n: null, t: true, f: false, num: -1.5 }, 'n: null\nt: true\nf: false\nnum: -1.5'],
-    ['hello\nworld', 'hello\nworld'],
-    [[1, { a: 2 }], '- 1\n-\n  a: 2'],
-    [42, '42'],
-    [{}, '{}'],
-    [{ a: { b: { c: { d: { e: { f: { g: { h: 1 } } } } } } } },
-      'a:\n  b:\n    c:\n      d:\n        e:\n          f: {"g":{"h":1}}'],
-    [JSON.parse('{"__proto__":{"x":1},"constructor":"c","</script>":"a\\u0007b\\u202ec\\td"}'),
-      '__proto__:\n  x: 1\nconstructor: c\n</script>: a\\u{7}b\\u{202E}c\\u{9}d'],
-  ];
-  for (const [payload, expected] of cases) assert.equal(await readableFor(payload), expected, JSON.stringify(payload));
+  for (const [payload, expected] of READABLE_CASES) assert.equal(await readableFor(payload), expected, JSON.stringify(payload));
   const deep = await readableFor({ a: { b: { c: { d: { e: { f: ['z'.repeat(300)] } } } } } });
   assert.equal(deep.split('\n').pop(), `          f: ["${'z'.repeat(198)}`);
   // a cut payload is no longer JSON: it is shown as it is
@@ -4233,6 +4234,130 @@ test('100. report page: the card shows the readable text and a short hash, the d
   assert.ok(detail.indexOf('Payload') < detail.indexOf('note: seen'));
   assert.ok(detail.indexOf('note: seen') < detail.indexOf('As signed (JSON)'));
   assert.ok(detail.indexOf('As signed (JSON)') < detail.indexOf('"note": "seen"'));
+});
+
+// ── 101 to 103: the plain views and the index show the event text (1.8.0, lot 5d) ─────────────────────
+const unesc = (s) => s.replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&amp;/g, '&');
+const plainTexts = (fallback) => [...fallback.matchAll(/<pre class="txt">\n([\s\S]*?)<\/pre>/g)].map((m) => unesc(m[1]));
+const plainItems = (fallback) => [...fallback.matchAll(/<li>(<div class="head">[\s\S]*?)<\/li>/g)].map((m) => m[1]);
+/** A page with one event whose row.x is replaced, to compare both functions on text no payload gives. */
+async function pageWithText(x) {
+  const html = await synthPage([item(1)]);
+  const data = dataBlock(html);
+  data.rows[0].x = x;
+  return readableShown(runPage(html, { json: JSON.stringify(data) }))[0];
+}
+
+test('101. readableText gives exactly the text the page script shows', async () => {
+  const { html } = await reportModules();
+  const BEL = String.fromCharCode(7);
+  const payloads = [
+    ...READABLE_CASES.map(([payload]) => payload),
+    { long: 'w'.repeat(9000) },
+    { t: 'first\r\nsecond\r\n', u: '\r\n', v: 'a\rb\nc\td', 'key\r\nkey': 1 },
+    '\nleading line feed',
+    JSON.parse('{"__proto__":{"constructor":null},"toString":"x"}'),
+    { [EVIL]: [EVIL, { [EVIL]: EVIL }], s: `</script><b>x</b>${RLO}${LS}${PS}${BEL}\ud800` },
+    { many: Array.from({ length: 40 }, () => 'z'.repeat(60)) },
+    { a: { b: { c: { d: { e: { f: { g: { h: [BEL, RLO, 'y'.repeat(400)] } } } } } } } },
+    { a: [[[[[[[[1]]]]]]]] },
+  ];
+  for (const payload of payloads) {
+    const page = await synthPage([item(1, { payload })]);
+    const x = dataBlock(page).rows[0].x;
+    const shown = readableShown(runPage(page))[0];
+    assert.equal(html.readableText(x), shown, JSON.stringify(payload).slice(0, 120));
+  }
+  for (const x of ['', 'not json\r\n' + BEL + RLO, '(payload could not be displayed)', '"\\ud800"', '  [ ]  ', '1e999']) {
+    assert.equal(html.readableText(x), await pageWithText(x), JSON.stringify(x));
+  }
+});
+
+test('102. report plain view: the latest 100 events as cards, with their text; hostile values stay inert', async () => {
+  const { html } = await reportModules();
+  const hostile = `</script><b>x</b>"'${RLO}${LS}`;
+  const items = Array.from({ length: 120 }, (_, i) => {
+    const p = i + 1;
+    let payload = { note: `event ${p}`, ...(p % 2 ? metaOf('cl', 's') : {}) };
+    if (p === 119) payload = { long: 'q'.repeat(9000) };
+    if (p === 120) payload = { [hostile]: hostile, ...metaOf(hostile, hostile) };
+    return item(p, { payload, ...(p === 120 ? { event_type: hostile } : {}) });
+  });
+  const page = await synthPage(items);
+  const rows = dataBlock(page).rows.slice(-100).reverse();
+  const fb = appFallback(page);
+  const cards = plainItems(fb);
+  assert.equal(cards.length, 100);
+  assert.ok(fb.includes('<h2>Latest events (newest first, at most 100)</h2>\n<ol class="rail">'));
+  assert.ok(!/<table|<tr|<td/.test(fb), 'no table');
+  assert.deepEqual(plainTexts(fb), rows.map((r) => html.readableText(r.x)));
+  cards.forEach((card, i) => {
+    const r = rows[i];
+    assert.ok(card.includes(`<span class="pos">#${r.p}</span>`) && card.includes(`<span class="when">`), `#${r.p}`);
+    assert.ok(card.includes(`<p class="hashline">hash <code>${r.h.slice(0, 12)}</code></p>`), `hash of #${r.p}`);
+    assert.ok(!card.includes(r.h.slice(0, 13)), 'only 12 characters');
+    assert.equal(card.includes('declared by the client process: '), r.c !== undefined || r.s !== undefined, `#${r.p}`);
+    assert.equal(card.includes('truncated, '), r.xt > 0, `#${r.p}`);
+  });
+  assert.ok(cards[3].includes('<p class="hashline">declared by the client process: cl 1, session s</p>'));
+  assert.ok(cards[3].includes('<span class="type">step</span>'));
+  assert.match(cards[1], /<p class="trunc">truncated, [0-9]+ more characters, see the export<\/p>/);
+  assert.equal([...page.matchAll(/<\/script>/g)].length, 2, 'the data block cannot be closed');
+  assert.ok(!page.includes(RLO) && !page.includes(LS));
+  assert.ok(!fb.includes('<b>') && !/<\/?script/i.test(fb) && fb.includes('&lt;/script&gt;&lt;b&gt;x&lt;/b&gt;&quot;&#39;\\u{202E}\\u{2028}'));
+  // empty chain: the same sentences as before; invalid chain: verdict and head sentence as before
+  const empty = appFallback(await synthPage([], { verdict: { state: 'empty', checked: 0, position: null, reason: 'no events' } }));
+  assert.ok(empty.trim().endsWith('<p>No events were found in this store for this agent.</p>'));
+  assert.ok(!empty.includes('<ol') && !empty.includes('<h2') && empty.includes('the detail of each event.</p>'));
+  const invalid = appFallback(await synthPage([item(1), item(2)], { verdict: { state: 'invalid', checked: 2, position: 2, reason: 'bad' } }));
+  assert.ok(invalid.includes('<p><strong>Chain INVALID: first failure at position 2: bad</strong></p>'));
+  assert.ok(invalid.includes(`<h2>Chain head</h2>\n<p>${HEAD_SENTENCES.invalid}</p>`));
+  assert.equal(plainItems(invalid).length, 2);
+});
+
+test('103. report index: the extract of each event on the live cards and in the plain view', async () => {
+  const { html, data } = await reportModules();
+  const hostile = `</script><b>x</b>"${RLO}${LS}`;
+  const payloads = [
+    { a: 1, b: 2, c: 3 }, // 3 lines: whole
+    { a: 1, b: 2, c: 3, d: 4 }, // 4 lines
+    'n'.repeat(200), // exactly 200
+    'm'.repeat(201),
+    '\u{1F600}'.repeat(250), // counted as code points
+    { [hostile]: hostile },
+  ];
+  const wanted = ['a: 1\nb: 2\nc: 3', 'a: 1\nb: 2\nc: 3 ...', 'n'.repeat(200), `${'m'.repeat(200)} ...`,
+    `${'\u{1F600}'.repeat(200)} ...`];
+  const all = [...payloads, ...Array.from({ length: 24 }, (_, i) => ({ n: i }))];
+  const rows = all.map((payload, i) => data.shapeRow(item(i + 1, {
+    timestamp: 1700000000 - i, payload: typeof payload === 'string' ? payload : { ...payload, ...metaOf('cl', 's') },
+  })));
+  const page = html.buildIndexPage({ generatedAt: new Date(1700001000000), version: '9.9.9', notes: [], skipped: [],
+    withoutIdentity: 0, pages: { a: 'report-a-1.html' },
+    agents: [{ label: 'a', file: 'report-a-1.html', events: rows.length, last: 1, state: 'valid', checked: rows.length, rows }] });
+  const d = dataBlock(page);
+  assert.deepEqual(d.timeline.slice(0, 5).map((e) => e.x), wanted);
+  assert.ok(d.timeline.every((e) => typeof e.x === 'string' && Array.from(e.x).length <= 204 && e.x.split('\n').length <= 3));
+  // live cards: head line, extract, then the declared line
+  const run = runPage(page);
+  const cards = run.nodes((n) => n.tag === 'li');
+  assert.deepEqual(cards[0].children.map((c) => c.attrs.get('class')), ['head', 'txt', 'hashline']);
+  assert.equal(textOf(cards[0].children[1]), wanted[0]);
+  assert.ok(textOf(cards[5].children[1]).includes('</script><b>x</b>"\\u{202E}\\u{2028}'));
+  // an item without an extract shows nothing extra
+  const bare = { ...d, timeline: d.timeline.map(({ x, ...rest }, i) => (i ? { ...rest, x: '' } : rest)) };
+  assert.equal(readableShown(runPage(page, { json: JSON.stringify(bare) })).length, 0);
+  // the plain view: the latest 20, no links but the agent list
+  const fb = appFallback(page);
+  assert.ok(fb.includes('<p>This is the plain summary of the page. With scripts enabled it also offers filters and links to each event.</p>'));
+  assert.ok(fb.includes('<h2>Latest events (newest first, at most 20)</h2>\n<ol class="rail">'));
+  assert.ok(fb.indexOf('<h2>Latest events') > fb.indexOf('</ul>'));
+  assert.equal(plainItems(fb).length, 20);
+  assert.deepEqual(plainTexts(fb), d.timeline.slice(0, 20).map((e) => e.x));
+  assert.ok(plainItems(fb)[0].startsWith('<div class="head"><span class="pos">a #1</span> <span class="type">step</span>'));
+  assert.equal([...fb.matchAll(/<a /g)].length, 1);
+  assert.ok(!page.includes(RLO) && !fb.includes('<b>') && !/<\/?script/i.test(fb));
+  assert.equal([...page.matchAll(/<\/script>/g)].length, 2);
 });
 
 // ── real home untouched ─────────────────────────────────────────────────────
