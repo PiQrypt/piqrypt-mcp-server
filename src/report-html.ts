@@ -2,13 +2,15 @@
  * Builds a report page: the Content-Security-Policy, the data block, the static stylesheet and
  * script, and a fallback for browsers that do not run scripts.
  *
- * The policy allows exactly one inline script and one inline stylesheet, by SHA-256 hash, and
- * nothing else. The data goes in a non-executable JSON block in which <, >, & and the line
- * separators U+2028 and U+2029 are written as \uXXXX escapes, so no value can close the block.
+ * The policy allows exactly one inline script and one inline stylesheet, by SHA-256 hash, and images
+ * only as data: URIs (the one embedded logo); nothing else is allowed. The data goes in a
+ * non-executable JSON block in which <, >, & and the line separators U+2028 and U+2029 are written as
+ * \uXXXX escapes, so no value can close the block.
  */
 
 import { createHash } from 'node:crypto';
 import { PAGE_CSS, PAGE_SCRIPT } from './report-page.js';
+import { LOGO_DATA_URI } from './report-logo.js';
 import { cutCodePoints, type ChainRead, type Row, type Verdict } from './report-data.js';
 
 export const DATA_ID = 'piqrypt-data';
@@ -40,7 +42,7 @@ function sha256Base64(text: string): string {
 
 export function cspFor(): string {
   return `default-src 'none'; script-src 'sha256-${sha256Base64(PAGE_SCRIPT)}'; ` +
-    `style-src 'sha256-${sha256Base64(PAGE_CSS)}'; base-uri 'none'; form-action 'none'`;
+    `style-src 'sha256-${sha256Base64(PAGE_CSS)}'; img-src data:; base-uri 'none'; form-action 'none'`;
 }
 
 /**
@@ -74,10 +76,12 @@ export function pageHtml(title: string, data: unknown, fallback: string): string
 <meta http-equiv="Content-Security-Policy" content="${cspFor()}">
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light">
 <title>${esc(visible(title))}</title>
 <style>${PAGE_CSS}</style>
 </head>
 <body>
+<header class="brand"><img src="${LOGO_DATA_URI}" width="44" height="44" alt=""><span>PiQrypt MCP Server</span></header>
 <main>
 <div id="app">${fallback}</div>
 </main>

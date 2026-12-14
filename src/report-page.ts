@@ -23,12 +23,9 @@
  */
 
 export const PAGE_CSS = `
-:root{--bg:#f4f7f6;--card:#fff;--ink:#14201b;--muted:#566860;--line:#d5dfdb;--accent:#00e09a;
---accent-ink:#00694a;--ok-bg:#e3fbf1;--ok-line:#00c785;--bad:#c92f2f;--bad-bg:#fdecec;--bad-line:#e25555;
---warn-bg:#fff6e0;--warn-line:#d9a21b;--code:#eef3f1;--shadow:0 1px 2px rgba(0,0,0,.06),0 6px 18px rgba(0,0,0,.05)}
-@media (prefers-color-scheme:dark){:root{--bg:#0c1411;--card:#131e19;--ink:#e5efea;--muted:#a3b5ac;
---line:#25352e;--accent-ink:#00e09a;--ok-bg:#0e2a20;--ok-line:#00a870;--bad:#ff7b7b;--bad-bg:#2d1414;
---bad-line:#b84040;--warn-bg:#2b2410;--warn-line:#a98318;--code:#0d1713;--shadow:none}}
+:root{color-scheme:light;--bg:#f5f7fa;--card:#ffffff;--ink:#0f1b2d;--muted:#52617a;--line:#d8dfe9;--rail:#b9c5d6;--link:#0b5cad;
+--ok-bg:#e6f7ef;--ok-line:#1f9d6b;--ok-ink:#0b6b45;--bad:#b42323;--bad-bg:#fdeeee;--bad-line:#d65a5a;
+--warn-bg:#fff6e0;--warn-line:#d9a21b;--code:#eef2f7;--shadow:0 1px 2px rgba(15,27,45,.06),0 6px 18px rgba(15,27,45,.05)}
 *{box-sizing:border-box}
 html{-webkit-text-size-adjust:100%}
 [hidden]{display:none!important}
@@ -47,7 +44,7 @@ word-break:break-all}
 .badge{border:1px solid var(--ok-line);background:var(--ok-bg);border-radius:14px;padding:16px 18px;margin:0 0 20px}
 .badge.bad{border-color:var(--bad-line);background:var(--bad-bg)}
 .badge.warn{border-color:var(--warn-line);background:var(--warn-bg)}
-.badge .big{font-size:1.2rem;font-weight:700;color:var(--accent-ink);margin:0;overflow-wrap:anywhere}
+.badge .big{font-size:1.2rem;font-weight:700;color:var(--ok-ink);margin:0;overflow-wrap:anywhere}
 .badge.bad .big{color:var(--bad)}
 .badge.warn .big{color:var(--ink)}
 .badge .small{margin:4px 0 0;color:var(--muted);font-size:.88rem}
@@ -58,26 +55,31 @@ ol.rail{list-style:none;margin:0 0 18px;padding:0 0 0 22px;border-left:3px solid
 ol.rail li{position:relative;margin:0 0 14px;padding:14px 16px;background:var(--card);border:1px solid var(--line);
 border-radius:12px;box-shadow:var(--shadow);min-width:0}
 ol.rail li::before{content:"";position:absolute;left:-31px;top:20px;width:13px;height:13px;border-radius:50%;
-background:var(--accent);border:3px solid var(--bg)}
+background:var(--rail);border:3px solid var(--bg)}
 ol.rail li.gap{border-style:dashed;color:var(--muted)}
 ol.rail li.gap::before{background:var(--warn-line)}
 .head{display:flex;flex-wrap:wrap;gap:4px 12px;align-items:baseline;margin:0 0 6px}
 .pos{font-weight:700}
-.type{color:var(--accent-ink);font-weight:600;overflow-wrap:anywhere}
+.type{display:inline-block;padding:1px 10px;border:1px solid var(--line);border-radius:999px;background:var(--code);
+color:var(--ink);font-size:.85rem;font-weight:600;overflow-wrap:anywhere}
+.txt{margin:0 0 8px;padding:10px 12px;background:var(--code);border-radius:8px;font-family:inherit;font-size:.95rem;
+line-height:1.5;white-space:pre-wrap;overflow-wrap:anywhere}
+.brand{max-width:900px;margin:0 auto;padding:18px 16px 0;display:flex;align-items:center;gap:12px;font-weight:700}
+.brand img{display:block;width:44px;height:44px;border-radius:10px}
 .when{color:var(--muted);font-size:.85rem}
 .hashline{margin:0 0 6px;font-size:.85rem;color:var(--muted);overflow-wrap:anywhere}
 pre{margin:0;padding:10px 12px;background:var(--code);border-radius:8px;font-size:.82rem;line-height:1.45;
 white-space:pre-wrap;overflow-wrap:anywhere}
 .trunc{margin:6px 0 0;color:var(--muted);font-size:.82rem;font-style:italic}
 .box{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:16px 18px;margin:0 0 18px}
-.box.tip{border-color:var(--ok-line)}
+.box.tip{border-color:var(--rail)}
 .box ul{margin:6px 0 0;padding-left:20px}
 .box li{margin:3px 0;overflow-wrap:anywhere}
 .tablewrap{overflow-x:auto;margin:0 0 18px}
 table{border-collapse:collapse;width:100%;font-size:.9rem}
 th,td{text-align:left;padding:6px 8px;border-bottom:1px solid var(--line);overflow-wrap:anywhere;vertical-align:top}
-a{color:var(--accent-ink)}
-a:focus-visible,input:focus-visible,select:focus-visible,button:focus-visible{outline:3px solid var(--accent-ink);
+a{color:var(--link)}
+a:focus-visible,input:focus-visible,select:focus-visible,button:focus-visible{outline:3px solid var(--link);
 outline-offset:2px}
 .filters{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px;margin:0 0 14px;padding:12px;
 background:var(--card);border:1px solid var(--line);border-radius:12px}
@@ -91,7 +93,7 @@ button:disabled{opacity:.55;cursor:default}
 textarea{display:block;width:100%;font:inherit;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,"Liberation Mono",monospace;
 font-size:.82rem;color:var(--ink);background:var(--code);border:1px solid var(--muted);border-radius:8px;padding:8px 10px;
 margin:0 0 10px;resize:vertical;overflow-wrap:anywhere;field-sizing:content}
-textarea:focus-visible{outline:3px solid var(--accent-ink);outline-offset:2px}
+textarea:focus-visible{outline:3px solid var(--link);outline-offset:2px}
 .pager{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:0 0 18px}
 .detail{margin:0 0 18px}
 .detail .facts{margin:0 0 14px}
@@ -110,7 +112,7 @@ export const PAGE_SCRIPT = String.raw`'use strict';
   var IDX_RE = /^[0-9]{1,6}$/;
   var CLASSES = new Set(['sub', 'facts', 'badge', 'bad', 'warn', 'big', 'small', 'note', 'rail', 'head',
     'pos', 'type', 'when', 'hashline', 'hash', 'trunc', 'box', 'tip', 'gap', 'filters', 'ctl', 'pager',
-    'detail', 'tablewrap']);
+    'detail', 'tablewrap', 'txt']);
   var HEAD_ADVICE = 'Keep this statement somewhere this machine\'s files cannot reach: another disk, a synced folder, ' +
     'a note. If the most recent events are ever deleted, the copy will show it. A copy is not an independent timestamp.';
   var ROLES = new Set(['status', 'alert']);
@@ -180,10 +182,63 @@ export const PAGE_SCRIPT = String.raw`'use strict';
     return node;
   }
 
-  function pre(text) {
+  function pre(text, cls) {
     var node = document.createElement('pre');
+    if (cls) attr(node, 'class', cls);
     node.appendChild(document.createTextNode(vis(text, true)));
     return node;
+  }
+
+  /*
+   * The payload as plain lines, "key: value", for reading and for the text filter. A payload that
+   * was cut is no longer JSON: it is then shown as it is. Keys and values are only ever read.
+   */
+  function readable(row) {
+    var raw = vis(row.x, true);
+    var value;
+    try {
+      value = JSON.parse(row.x);
+    } catch (e) {
+      return raw;
+    }
+    function isBox(v) { return v !== null && typeof v === 'object'; }
+    function emptyText(v) { return Array.isArray(v) ? '[]' : '{}'; }
+    function scalar(v) {
+      if (typeof v === 'string') return v === '' ? '(empty)' : vis(v.split('\r\n').join('\n'), true);
+      return String(v);
+    }
+    function indent(text) {
+      return text.split('\n').map(function (line) { return '  ' + line; }).join('\n');
+    }
+    function entry(label, v, depth) {
+      if (isBox(v)) {
+        if (!Object.keys(v).length) return label + ' ' + emptyText(v);
+        if (depth >= 6) return label + ' ' + vis(Array.from(JSON.stringify(v)).slice(0, 200).join(''), true);
+        return label + '\n' + indent(block(v, depth + 1));
+      }
+      return label + ' ' + scalar(v).split('\n').join('\n  ');
+    }
+    function block(v, depth) {
+      var lines = [];
+      if (Array.isArray(v)) {
+        v.forEach(function (item) { lines.push(entry('-', item, depth)); });
+      } else {
+        Object.keys(v).forEach(function (key) { lines.push(entry(vis(key, true) + ':', v[key], depth)); });
+      }
+      return lines.join('\n');
+    }
+    try {
+      if (!isBox(value)) return scalar(value);
+      return Object.keys(value).length ? block(value, 1) : emptyText(value);
+    } catch (e) {
+      return raw;
+    }
+  }
+
+  var readableTexts = new Map();
+  function readableOf(row) {
+    if (!readableTexts.has(row.p)) readableTexts.set(row.p, readable(row));
+    return readableTexts.get(row.p);
   }
 
   function focusNode(node) {
@@ -233,11 +288,18 @@ export const PAGE_SCRIPT = String.raw`'use strict';
     return tally(rows, pick).map(function (e) { return e[0]; }).sort();
   }
 
-  function countBox(title, entries) {
-    if (!entries.length) return null;
-    var items = entries.slice(0, 10).map(function (e) { return el('li', null, [e[0] + ': ' + e[1]]); });
-    if (entries.length > 10) items.push(el('li', null, ['and ' + (entries.length - 10) + ' more']));
-    return el('section', 'box', [el('h2', null, [title]), el('ul', null, items)]);
+  function summaryBox(rows) {
+    var facts = [];
+    [['By type', function (r) { return r.y; }], ['By client', function (r) { return r.c; }],
+      ['By session', function (r) { return r.s; }]].forEach(function (pair) {
+      var entries = tally(rows, pair[1]);
+      if (!entries.length) return;
+      var text = entries.slice(0, 10).map(function (e) { return e[0] + ': ' + e[1]; }).join(', ');
+      if (entries.length > 10) text += ', and ' + (entries.length - 10) + ' more';
+      facts.push(el('dt', null, [pair[0]]), el('dd', null, [text]));
+    });
+    if (!facts.length) return null;
+    return el('section', 'box', [el('h2', null, ['Summary']), el('dl', 'facts', facts)]);
   }
 
   /* ---- controls: created here, wired with addEventListener, never stored ---- */
@@ -372,15 +434,19 @@ export const PAGE_SCRIPT = String.raw`'use strict';
   }
 
   var openers = new Map();
-  function card(row, byPos, onOpen) {
+  function typeLabel(row) {
+    return el('span', 'type', [row.y === null || row.y === undefined ? 'event' : row.y]);
+  }
+
+  function card(row, onOpen) {
     var kids = [
       el('div', 'head', [
         el('span', 'pos', ['#' + row.p]),
-        el('span', 'type', [row.y === null || row.y === undefined ? 'event' : row.y]),
+        typeLabel(row),
         el('span', 'when', [utc(row.t)]),
       ]),
-      el('p', 'hashline', ['hash ', el('code', null, [row.h])]),
-      el('p', 'hashline', [previousText(row, byPos)]),
+      pre(readableOf(row), 'txt'),
+      el('p', 'hashline', ['hash ', el('code', null, [String(row.h).slice(0, 12)])]),
     ];
     if (row.c !== undefined || row.s !== undefined) kids.push(el('p', 'hashline', [declared(row)]));
     var refs = Array.isArray(row.r) ? row.r : [];
@@ -389,7 +455,6 @@ export const PAGE_SCRIPT = String.raw`'use strict';
       kids.push(el('ul', null, refs.map(function (ref) { return refNode(ref, data.own); })));
       if (row.rm > 0) kids.push(el('p', 'trunc', ['and ' + row.rm + ' more references not shown']));
     }
-    kids.push(pre(row.x));
     if (row.xt > 0) kids.push(el('p', 'trunc', ['truncated, ' + row.xt + ' more characters, see the export']));
     var opener = button('Details of #' + row.p, function () { onOpen(row.p); });
     openers.set(row.p, opener);
@@ -405,7 +470,7 @@ export const PAGE_SCRIPT = String.raw`'use strict';
       el('dt', null, ['Event hash']), el('dd', null, [el('code', null, [row.h])]),
       el('dt', null, ['Previous']), el('dd', null, [previousText(row, byPos)]),
       el('dt', null, ['Time']), el('dd', null, [utc(row.t)]),
-      el('dt', null, ['Type']), el('dd', null, [row.y === null || row.y === undefined ? 'event' : row.y]),
+      el('dt', null, ['Type']), el('dd', null, [typeLabel(row)]),
     ];
     if (row.c !== undefined) facts.push(el('dt', null, ['Client']), el('dd', null, [row.c]));
     if (row.cv !== undefined) facts.push(el('dt', null, ['Client version']), el('dd', null, [row.cv]));
@@ -425,6 +490,8 @@ export const PAGE_SCRIPT = String.raw`'use strict';
       if (row.rm > 0) kids.push(el('p', 'trunc', ['and ' + row.rm + ' more references not shown']));
     }
     kids.push(el('h2', null, ['Payload']));
+    kids.push(pre(readableOf(row), 'txt'));
+    kids.push(el('h2', null, ['As signed (JSON)']));
     kids.push(pre(row.x));
     if (row.xt > 0) kids.push(el('p', 'trunc', ['truncated, ' + row.xt + ' more characters, see the export']));
     var steps = [];
@@ -500,9 +567,15 @@ export const PAGE_SCRIPT = String.raw`'use strict';
       out.push(el('p', 'note', ['Generated by @piqrypt/mcp-server ' + data.version + '.']));
       return out;
     }
-    out.push(countBox('Events by type', tally(rows, function (r) { return r.y; })));
-    out.push(countBox('Events by client', tally(rows, function (r) { return r.c; })));
-    out.push(countBox('Events by session', tally(rows, function (r) { return r.s; })));
+    var headKids = [el('h2', null, ['Chain head'])];
+    if (typeof data.head === 'string') {
+      copyHead(headKids, data.head);
+    } else if (typeof data.headNote === 'string') {
+      headKids.push(el('p', null, [data.headNote]));
+    }
+    headKids.push(el('p', null, [HEAD_ADVICE]));
+    out.push(el('section', 'box tip', headKids));
+    out.push(summaryBox(rows));
 
     var entries = rows.map(function (r) { return { p: r.p, row: r }; })
       .concat(Array.from(gaps).filter(function (p) { return !byPos.has(p); }).map(function (p) { return { p: p, row: null }; }))
@@ -513,7 +586,7 @@ export const PAGE_SCRIPT = String.raw`'use strict';
       return f.text !== '' || f.type !== '' || f.client !== '' || f.session !== '' || f.from !== '' || f.to !== '';
     }
     function matches(row) {
-      if (f.text !== '' && !String(row.x).toLowerCase().includes(f.text)) return false;
+      if (f.text !== '' && !readableOf(row).toLowerCase().includes(f.text)) return false;
       if (f.type !== '' && row.y !== f.type) return false;
       if (f.client !== '' && row.c !== f.client) return false;
       if (f.session !== '' && row.s !== f.session) return false;
@@ -575,7 +648,7 @@ export const PAGE_SCRIPT = String.raw`'use strict';
       if (f.note) listBox.appendChild(el('p', 'warn', [f.note]));
       listBox.appendChild(el('p', 'note', [loadedMatches + ' of ' + rows.length + ' loaded events match the filters.']));
       var items = list.slice(f.page * SHOWN, f.page * SHOWN + SHOWN).map(function (e) {
-        if (e.row) return card(e.row, byPos, open);
+        if (e.row) return card(e.row, open);
         return el('li', 'gap', ['event at position ' + e.p + ' not loaded (larger than the answer limit): ' +
           'read it with the export tool']);
       });
@@ -614,14 +687,6 @@ export const PAGE_SCRIPT = String.raw`'use strict';
     out.push(listBox);
     out.push(detailBox);
     draw();
-    var headKids = [el('h2', null, ['Chain head'])];
-    if (typeof data.head === 'string') {
-      copyHead(headKids, data.head);
-    } else if (typeof data.headNote === 'string') {
-      headKids.push(el('p', null, [data.headNote]));
-    }
-    headKids.push(el('p', null, [HEAD_ADVICE]));
-    out.push(el('section', 'box tip', headKids));
     out.push(el('section', 'box', [el('h2', null, ['What this page does and does not prove']),
       el('p', null, ['A valid chain shows that no event was changed, and that none was inserted or removed ' +
         'from the middle.']),
@@ -685,8 +750,7 @@ export const PAGE_SCRIPT = String.raw`'use strict';
         var label = row.a + ' #' + row.p;
         var file = pageFiles.get(row.a);
         var anchor = file ? link(label, file, '#e' + row.p) : null;
-        var kids = [el('div', 'head', [el('span', 'pos', [anchor || label]),
-          el('span', 'type', [row.y === null || row.y === undefined ? 'event' : row.y]),
+        var kids = [el('div', 'head', [el('span', 'pos', [anchor || label]), typeLabel(row),
           el('span', 'when', [utc(row.t)])])];
         if (row.c !== undefined || row.s !== undefined) {
           kids.push(el('p', 'hashline', ['declared by the client process: ' +

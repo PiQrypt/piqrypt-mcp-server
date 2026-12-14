@@ -3175,7 +3175,7 @@ test('65. report page: exact CSP, hashes recomputed from the file, one script, n
   const style = html.match(/<style>([\s\S]*?)<\/style>/)[1];
   const script = scriptOf(html);
   const csp = `default-src 'none'; script-src 'sha256-${sha256b64(script)}'; style-src 'sha256-${sha256b64(style)}'; ` +
-    `base-uri 'none'; form-action 'none'`;
+    `img-src data:; base-uri 'none'; form-action 'none'`;
   assert.ok(html.includes(`<head>\n<meta http-equiv="Content-Security-Policy" content="${csp}">`),
     'the policy is the first element of head and has the exact value');
   assert.equal([...html.matchAll(/<script/g)].length, 2, 'one data block and one script');
@@ -3184,7 +3184,7 @@ test('65. report page: exact CSP, hashes recomputed from the file, one script, n
   assert.equal(scriptOf(second), script, 'the script is the same bytes on every run');
   const { page } = await reportModules();
   assert.equal(script, page.PAGE_SCRIPT);
-  for (const bad of [/\son[a-z]+\s*=/i, /javascript:/i, /https?:/i, /\sstyle\s*=/i, /\ssrc\s*=/i, /<link/i, /<img/i,
+  for (const bad of [/\son[a-z]+\s*=/i, /javascript:/i, /https?:/i, /\sstyle\s*=/i, /<link/i,
     /<iframe/i, /<object/i, /<embed/i, /<form/i, /<base/i, /<meta http-equiv="refresh"/i]) {
     assert.ok(!bad.test(html), `the page matches ${bad}`);
   }
@@ -3283,6 +3283,7 @@ test('69. report page: empty chain, one event, many events, gaps, changed chain,
   assert.ok(!e.text.includes('has an identity'));
   // one event
   const one = runPage(await synthPage([item(1)]));
+  one.click('Details of #1');
   assert.ok(one.text.includes('hash of the previous event: none, this is the first event'));
   assert.ok(!one.text.includes('previous_hash'));
   // more than 1000 events: 50 cards, newest first
@@ -3294,9 +3295,12 @@ test('69. report page: empty chain, one event, many events, gaps, changed chain,
   const gapped = runPage(await synthPage([item(3), item(4), item(6)], { total: 6, gaps: [5] }));
   assert.ok(gapped.text.includes('event at position 5 not loaded (larger than the answer limit): ' +
     'read it with the export tool'));
-  assert.ok(gapped.text.includes(`hash of the previous event (position 3): ${HASH(3)}`));
-  assert.ok(gapped.text.includes('hash of the previous event (position 2): outside the loaded range'));
-  assert.ok(gapped.text.includes('hash of the previous event (position 5): outside the loaded range'));
+  for (const [p, previous] of [[4, `(position 3): ${HASH(3)}`], [3, '(position 2): outside the loaded range'],
+    [6, '(position 5): outside the loaded range']]) {
+    gapped.click(`Details of #${p}`);
+    assert.ok(gapped.text.includes(`hash of the previous event ${previous}`), previous);
+    gapped.click('Back to the list');
+  }
   // the chain changed while reading
   const changed = runPage(await synthPage([item(1), item(2)], { total: 7, changed: true,
     verdict: { state: 'valid', checked: 5, position: null, reason: '' } }));
@@ -4092,6 +4096,143 @@ test('93. metadata: smithery.json, server.json and package.json match the built 
   assert.equal(new Set(pkg.keywords).size, pkg.keywords.length, 'duplicate keyword');
   assert.equal(pkg.description, 'Tamper-evident audit trail for AI assistants over MCP: each event is signed ' +
     '(Ed25519 + ML-DSA-65) and chained by hash. Local keys, no account, free, MIT.');
+});
+
+// ── 94 to 100: light page, logo, chain head on top, readable text (1.8.0, lot 5c) ─────────────────────
+const textOf = (node) => (node.text !== undefined ? node.text : node.children.map(textOf).join('\n'));
+const readableShown = (run) => run.nodes((n) => n.tag === 'pre' && n.attrs.get('class') === 'txt').map((n) => n.children[0].text);
+const readableFor = async (payload) => readableShown(runPage(await synthPage([item(1, { payload })])))[0];
+
+test('94. report page: every generated page has one script, one stylesheet, the exact policy and only the logo', async () => {
+  const { html } = await reportModules();
+  const { LOGO_DATA_URI, LOGO_JPEG_BASE64 } = await import(distUrl('report-logo.js'));
+  const bytes = Buffer.from(LOGO_JPEG_BASE64, 'base64');
+  assert.equal(bytes.length, 2505);
+  assert.equal(createHash('sha256').update(bytes).digest('hex'), '23f127d5160880e26ee7745f58e0abfbacdbcb3dd7fbed510d85fb487572e658');
+  assert.equal(LOGO_DATA_URI, `data:image/jpeg;base64,${LOGO_JPEG_BASE64}`);
+  const pages = [
+    await synthPage([item(1), item(2)]),
+    await synthPage([item(1)], { mode: 'all', pages: {}, own: 'report-own.html' }),
+    await synthPage([], { verdict: { state: 'empty', checked: 0, position: null, reason: 'no events' } }),
+    await synthPage([item(1), item(2)], { verdict: { state: 'invalid', checked: 2, position: 2, reason: EVIL } }),
+    html.buildIndexPage({ generatedAt: new Date(1700001000000), version: '9.9.9', notes: [], pages: {}, skipped: [],
+      withoutIdentity: 0, agents: [] }),
+  ];
+  for (const page of pages) {
+    const styles = [...page.matchAll(/<style>([\s\S]*?)<\/style>/g)];
+    assert.equal(styles.length, 1);
+    const script = scriptOf(page);
+    const policy = page.match(/content="(default-src[^"]*)"/)[1];
+    assert.equal(policy, `default-src 'none'; script-src 'sha256-${sha256b64(script)}'; ` +
+      `style-src 'sha256-${sha256b64(styles[0][1])}'; img-src data:; base-uri 'none'; form-action 'none'`);
+    const images = [...page.matchAll(/<img\b[^>]*>/g)];
+    assert.equal(images.length, 1, 'one image');
+    assert.equal(images[0][0], `<img src="${LOGO_DATA_URI}" width="44" height="44" alt="">`);
+    assert.ok(page.indexOf('<header class="brand">') < page.indexOf('<main>') && page.includes('<span>PiQrypt MCP Server</span></header>'));
+    assert.ok(page.includes('<meta name="color-scheme" content="light">'));
+    assert.ok(!styles[0][1].includes('prefers-color-scheme'));
+    const markup = page.replace(styles[0][0], '').replace(/<script[^>]*>[\s\S]*?<\/script>/g, '');
+    for (const bad of [/\sstyle\s*=/i, /<[^>]*\son[a-z]+\s*=/i, /javascript:/i, /https?:/i]) {
+      assert.ok(!bad.test(markup), `the page matches ${bad}`);
+    }
+  }
+});
+
+test('95. report page: every text colour has a contrast of at least 4.5:1 on its background', async () => {
+  const { page } = await reportModules();
+  const colour = new Map([...page.PAGE_CSS.matchAll(/--([a-z-]+):(#[0-9a-f]{6});/g)].map((m) => [m[1], m[2]]));
+  const luminance = (hex) => [1, 3, 5].map((i) => parseInt(hex.slice(i, i + 2), 16) / 255)
+    .map((c) => (c <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4))
+    .reduce((sum, c, i) => sum + c * [0.2126, 0.7152, 0.0722][i], 0);
+  const contrast = (a, b) => {
+    const [low, high] = [luminance(colour.get(a)), luminance(colour.get(b))].sort((x, y) => x - y);
+    return (high + 0.05) / (low + 0.05);
+  };
+  for (const [ink, paper] of [['ink', 'bg'], ['ink', 'card'], ['muted', 'bg'], ['muted', 'card'], ['link', 'card'],
+    ['link', 'bg'], ['ok-ink', 'ok-bg'], ['bad', 'bad-bg'], ['ink', 'code'], ['muted', 'code'], ['muted', 'ok-bg'],
+    ['muted', 'bad-bg'], ['muted', 'warn-bg'], ['ink', 'warn-bg']]) {
+    assert.ok(contrast(ink, paper) >= 4.5, `${ink} on ${paper}: ${contrast(ink, paper).toFixed(2)}`);
+  }
+});
+
+test('96. report page: green is used by the verdict only, and no accent colour is left', async () => {
+  const { page } = await reportModules();
+  const users = [...page.PAGE_CSS.matchAll(/([^{}]+)\{([^{}]*)\}/g)].filter((m) => m[2].includes('var(--ok-'))
+    .map((m) => m[1].trim());
+  assert.ok(users.length > 0 && users.every((s) => /^\.badge( |$)/.test(s)), users.join(' | '));
+  assert.ok(!page.PAGE_CSS.includes('--accent'));
+});
+
+test('97. report page: the payload as readable lines, exactly', async () => {
+  const cases = [
+    [{ a: 'x', n: 2 }, 'a: x\nn: 2'],
+    [{ o: { k: 'v', p: { q: 1 } }, z: {} }, 'o:\n  k: v\n  p:\n    q: 1\nz: {}'],
+    [{ list: [1, 'two', null], none: [] }, 'list:\n  - 1\n  - two\n  - null\nnone: []'],
+    [{ items: [{ a: 1, b: 2 }, [3], {}] }, 'items:\n  -\n    a: 1\n    b: 2\n  -\n    - 3\n  - {}'],
+    [{ o: { t: 'one\ntwo' } }, 'o:\n  t: one\n    two'],
+    [{ e: '' }, 'e: (empty)'],
+    [{ t: 'first\r\nsecond\r\nthird' }, 't: first\n  second\n  third'],
+    [{ t: 'a\rb' }, 't: a\\u{D}b'],
+    [{ t: 'a\tb' }, 't: a\\u{9}b'],
+    [{ n: null, t: true, f: false, num: -1.5 }, 'n: null\nt: true\nf: false\nnum: -1.5'],
+    ['hello\nworld', 'hello\nworld'],
+    [[1, { a: 2 }], '- 1\n-\n  a: 2'],
+    [42, '42'],
+    [{}, '{}'],
+    [{ a: { b: { c: { d: { e: { f: { g: { h: 1 } } } } } } } },
+      'a:\n  b:\n    c:\n      d:\n        e:\n          f: {"g":{"h":1}}'],
+    [JSON.parse('{"__proto__":{"x":1},"constructor":"c","</script>":"a\\u0007b\\u202ec\\td"}'),
+      '__proto__:\n  x: 1\nconstructor: c\n</script>: a\\u{7}b\\u{202E}c\\u{9}d'],
+  ];
+  for (const [payload, expected] of cases) assert.equal(await readableFor(payload), expected, JSON.stringify(payload));
+  const deep = await readableFor({ a: { b: { c: { d: { e: { f: ['z'.repeat(300)] } } } } } });
+  assert.equal(deep.split('\n').pop(), `          f: ["${'z'.repeat(198)}`);
+  // a cut payload is no longer JSON: it is shown as it is
+  const cut = await synthPage([item(1, { payload: { long: 'w'.repeat(9000) } })]);
+  const run = runPage(cut);
+  assert.equal(readableShown(run)[0], dataBlock(cut).rows[0].x);
+  assert.ok(run.text.includes('truncated, '));
+});
+
+test('98. report page: the text filter searches the readable text', async () => {
+  const run = runPage(await synthPage([item(1, { payload: { q: 'He said "go"\nthen left' } }), item(2, { payload: { q: 'nothing' } })]));
+  for (const [typed, count] of [['said "go"', 1], ['THEN LEFT', 1], ['q: nothing', 1], ['":', 0], ['{', 0], ['', 2]]) {
+    run.set('f-text', typed, 'input');
+    assert.ok(run.text.includes(`${count} of 2 loaded events match the filters.`), typed);
+  }
+});
+
+test('99. report page: chain head, then summary, then events; one summary box', async () => {
+  const items = Array.from({ length: 12 }, (_, i) => item(i + 1, {
+    event_type: `t${String(i).padStart(2, '0')}`, payload: { _mcp: { client: { name: 'cl', version: '1' } } },
+  }));
+  const run = runPage(await synthPage(items));
+  const titles = run.root.children.map((n) => {
+    const head = n.tag === 'h2' ? n : n.children.find((c) => c.tag === 'h2');
+    return head ? textOf(head) : null;
+  }).filter(Boolean);
+  assert.deepEqual(titles, ['Chain head', 'Summary', 'Events', 'What this page does and does not prove']);
+  assert.ok(!run.allText.includes('Events by'));
+  const summary = run.root.children.find((n) => n.children.some((c) => c.tag === 'h2' && textOf(c) === 'Summary'));
+  const facts = summary.children.find((n) => n.tag === 'dl').children.map(textOf);
+  const types = items.slice(0, 10).map((i) => `${i.event_type}: 1`).join(', ');
+  assert.deepEqual(facts, ['By type', `${types}, and 2 more`, 'By client', 'cl: 12']);
+  const empty = runPage(await synthPage([], { verdict: { state: 'empty', checked: 0, position: null, reason: 'no events' } }));
+  assert.ok(!empty.allText.includes('Chain head') && !empty.allText.includes('Summary'));
+});
+
+test('100. report page: the card shows the readable text and a short hash, the detail keeps everything', async () => {
+  const hash = 'abcdef012345' + 'f'.repeat(116);
+  const run = runPage(await synthPage([item(1), item(2, { event_hash: hash, payload: { note: 'seen' } })]));
+  const card = textOf(run.find('e2'));
+  assert.ok(card.includes('note: seen') && card.includes('abcdef012345'));
+  assert.ok(!card.includes('abcdef012345f') && !card.includes('previous event') && !card.includes('"note"'));
+  run.click('Details of #2');
+  const detail = textOf(run.nodes((n) => n.tag === 'section' && n.attrs.get('id') === 'e2')[0]);
+  assert.ok(detail.includes(hash) && detail.includes(`hash of the previous event (position 1): ${HASH(1)}`));
+  assert.ok(detail.indexOf('Payload') < detail.indexOf('note: seen'));
+  assert.ok(detail.indexOf('note: seen') < detail.indexOf('As signed (JSON)'));
+  assert.ok(detail.indexOf('As signed (JSON)') < detail.indexOf('"note": "seen"'));
 });
 
 // ── real home untouched ─────────────────────────────────────────────────────
