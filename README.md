@@ -1,7 +1,7 @@
 # PiQrypt MCP Server
 <!-- mcp-name: io.github.PiQrypt/audit-trail -->
 
-**A tamper-evident logbook for your AI assistant. Signed with post-quantum cryptography. Stored on your machine. Free.**
+**A tamper-evident audit trail for your AI assistant. Every event is signed (Ed25519 + ML-DSA-65), chained by hash and kept on your machine. Free, no account.**
 
 [![MCP](https://img.shields.io/badge/MCP-Compatible-blue)](https://modelcontextprotocol.io)
 [![npm](https://img.shields.io/npm/v/%40piqrypt%2Fmcp-server?style=flat-square&color=00e09a)](https://www.npmjs.com/package/@piqrypt/mcp-server)
@@ -9,54 +9,38 @@
 [![AISS](https://img.shields.io/badge/AISS-2.1-green)](https://aiss-standard.org)
 [![License](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
-Your assistant decides things and does things. A chat history can be edited or deleted. This
-server lets your assistant **sign** what it decides and does, one event after another, into a
-log that is chained by hash and kept on your machine. Months later, you (or anyone you hand the
-log to) can check that nothing was changed, inserted or removed from the middle of it.
+Your assistant decides things and does things. A chat history can be edited or deleted. This MCP server lets your assistant sign what it decides and does, one event after another, into an audit log that is chained by hash and stored on your machine. Months later, you (or anyone you hand the log to) can check that no event was changed, inserted or removed from the middle. A valid chain does not prove the time, who holds the keys, or that the latest events are all present: see [what a valid chain proves, and what it does not](#what-a-valid-chain-proves-and-what-it-does-not).
+
+**Jump to:** [Quick start](#quick-start-three-steps) · [Back up and anchor your chain](#back-up-and-anchor-your-chain) · [Keys](#keys-read-this-once) · [Tools](#tools) · [Report](#report-see-your-log-as-a-page) · [Security](#security) · [Troubleshooting](#troubleshooting)
 
 ---
 
-## See it in 30 seconds
+## Quick start: three steps
 
-> **You:** Record a decision for the agent `deploy-bot`: "Ship v2.3 to production, all tests green."
->
-> **Assistant:** Signed. `position 1` · `event_hash 3f9a1c…e07b` · Ed25519 + ML-DSA-65
->
-> **You:** Now record the result: "Deployed, health check OK."
->
-> **Assistant:** Signed. `position 2`, chained to `3f9a1c…`
->
-> **You:** Verify the chain.
->
-> **Assistant:** `valid: true`, 2 events checked.
+### 1. Check Node.js and Python
 
-Change one character of event 1 afterwards, and the same check answers `valid: false` and names
-the event that fails. (Illustrative values, answers abridged. Every real answer also carries the
-full signed event.)
+You need **Node.js 18 or later** and **Python 3.9 or later**. Open a terminal and run these two
+commands. Each must print a version number.
 
-**Six months later:** ask "what did `deploy-bot` do in December?". The assistant searches the log,
-verifies it, and you can export it as a file for a client, a colleague or an auditor.
+```bash
+node --version
+python --version
+```
 
-## Why it is different from a chat history
+On some systems the second command is `python3 --version`.
 
-| | Chat history | PiQrypt MCP Server |
-|---|---|---|
-| Can be edited or deleted afterwards | Yes | An edit, an insertion or a removal in the middle is detected |
-| Checkable by someone else | No | Yes, with the agent's public keys |
-| Signed | No | Ed25519 **and** ML-DSA-65 (FIPS 204), both required |
-| Where it lives | Usually the provider's servers | Your machine (`~/.aiss`) |
-| Account, quota, telemetry | Yes | None |
+If one of them is missing, install it first: Node.js from [nodejs.org](https://nodejs.org) and
+Python from [python.org](https://www.python.org). A terminal is the Terminal app on macOS and Linux,
+and PowerShell on Windows.
 
-Built on the open [AISS standard](https://aiss-standard.org) (`aiss-standard`, MIT).
+### 2. Connect it to your client
 
-## Quick start (about a minute)
+Your client is the application where you talk to your assistant. Add the server to its MCP
+configuration, then **restart the client fully** (quit it completely, also from the system tray or
+the menu bar, then open it again).
 
-You need **Node.js 18+** and **Python 3.9+**. The first tool call creates a private Python
-environment and installs the engine (about a minute, network needed once). To do it ahead of
-time: `npx -y @piqrypt/mcp-server@latest --setup`.
-
-Add this to your client's MCP configuration (the `mcpServers` section of its JSON settings;
-desktop chat clients usually have it under Settings, Developer):
+Most clients use the `mcpServers` section of a JSON settings file (desktop chat clients usually
+have it under Settings, Developer):
 
 ```json
 {
@@ -69,10 +53,36 @@ desktop chat clients usually have it under Settings, Developer):
 }
 ```
 
-Restart the client fully, then ask it: *"Record a test decision for the agent `demo`, then verify
-the chain."*
+If your file already lists other servers, add the `"piqrypt": { ... }` entry inside the existing
+`mcpServers` block, separated from the others by a comma. If you cannot find the file, look for
+"MCP" or "Developer" in your client's settings or documentation.
+
+Clients that use a TOML file for their MCP servers take the same command and arguments:
+
+```toml
+[mcp_servers.piqrypt]
+command = "npx"
+args = ["-y", "@piqrypt/mcp-server@latest"]
+```
 
 **Use `@latest`.** Without a version, `npx` can keep serving an old copy from its cache.
+
+### 3. Sign and verify
+
+Ask your assistant: *"Record a test decision for the agent `demo`, then verify the chain."*
+
+The first call prepares a private Python environment. This takes about a minute and needs the
+network once. To do it ahead of time: `npx -y @piqrypt/mcp-server@latest --setup`.
+
+Your client may ask you to allow the tool the first time it is used: allow it.
+
+The answer must say `valid: true`. Your keys and events are now under `~/.aiss` (the `.aiss`
+folder in your home folder).
+
+On a Linux machine with no keystore, the first signature is refused with a message that lists the
+ways out; see [Troubleshooting](#troubleshooting).
+
+If the tools do not appear, see [Troubleshooting](#troubleshooting).
 
 <details>
 <summary><b>Windows, slow networks, antivirus that inspects HTTPS</b></summary>
@@ -96,6 +106,42 @@ the chain."*
 - From source: `git clone https://github.com/PiQrypt/piqrypt-mcp-server`, then `npm install`,
   `npm run build`, `node dist/index.js --setup`.
 </details>
+
+To make the assistant sign by itself when it matters, see
+[Make your assistant use it](#make-your-assistant-use-it).
+
+## See it in 30 seconds
+
+> **You:** Record a decision for the agent `deploy-bot`: "Ship v2.3 to production, all tests green."
+>
+> **Assistant:** Signed. `position 1` · `event_hash 3f9a1c…e07b` · Ed25519 + ML-DSA-65
+>
+> **You:** Now record the result: "Deployed, health check OK."
+>
+> **Assistant:** Signed. `position 2`, chained to `3f9a1c…`
+>
+> **You:** Verify the chain.
+>
+> **Assistant:** `valid: true`, 2 events checked.
+
+Change one character of event 1 afterwards, and the same check answers `valid: false` and names
+the event that fails. (Illustrative values, answers abridged. A real answer also carries the full
+signed event, unless `compact` is `true`.)
+
+**Six months later:** ask "what did `deploy-bot` do in December?". The assistant searches the log,
+verifies it, and you can export it as a file for a client, a colleague or an auditor.
+
+## Why it is different from a chat history
+
+| | Chat history | PiQrypt MCP Server |
+|---|---|---|
+| Can be edited or deleted afterwards | Yes | An edit, an insertion or a removal in the middle is detected |
+| Checkable by someone else | No | Yes, with the agent's public keys |
+| Signed | No | Ed25519 **and** ML-DSA-65 (a FIPS 204 algorithm), both required |
+| Where it lives | Usually the provider's servers | Your machine (`~/.aiss`) |
+| Account, quota, telemetry | Yes | None |
+
+Built on the open [AISS standard](https://aiss-standard.org) (`aiss-standard`, MIT).
 
 ## Make your assistant use it
 
@@ -133,23 +179,31 @@ print the path (one line: the page, or the index). Files are saved under `~/.ais
 moment, so run the command again to see events added since. `--all` cannot be combined with an
 agent id.
 
-**What a page shows.** The agent, its cryptographic id, the verdict of the chain verification
-(computed when the page was generated; the page does not check the signatures again), the number of
-events, counts by event type, client and session, the list of events with filters (text in the
-payload, type, client, session, date range), newest or oldest first, 50 per page, and a detail view
-for each event: hash, hash of the previous event, UTC time, payload, the client name, version and
-session that the client process declared, and references to events of other identities (a link when
-the page of the other identity was written in the same run). An address ending in `#e<position>`
-opens that event. Without scripts, a plain summary is shown instead: verdict, facts, latest event
-hash and a table of the latest 100 events. A page whose chain is valid and fully loaded also shows a chain
-head statement (agent, cryptographic id, number of events, hash of the latest event, generation time)
-to copy and keep somewhere this machine's files cannot reach.
+**What a page shows.** Pages are light only. From the top: the agent, its cryptographic id, the
+algorithm, the number of events and the generation time; the verdict of the chain verification
+(computed when the page was generated; the page does not check the signatures again); the chain head
+statement; a Summary (counts by event type, client and session); then the events, with filters
+(text, type, client, session, date range), newest or oldest first, 50 per page. Each event shows its
+position, type and UTC time, its payload as readable `key: value` lines, a short hash, and the
+client name, version and session that the client process declared. The text filter searches that
+readable text. The detail view of an event adds the full hash, the hash of the previous event,
+references to events of other identities (a link when the page of the other identity was written in
+the same run) and, under "As signed (JSON)", the payload as JSON (without the `_mcp` key, whose
+values are shown as the client details). An address ending in `#e<position>` opens that event. The
+chain head statement (agent, cryptographic id, number of events, hash of the latest event,
+generation time) appears only when the chain is valid and fully loaded; see
+[Back up and anchor your chain](#back-up-and-anchor-your-chain).
+
+**Without scripts**, a plain view is shown instead. For an agent: the verdict, the facts, the latest
+100 events with their readable text, and the chain head statement. The index page shows its agent list
+and the latest 20 events, with the first three lines of each (at most 200 characters).
 
 **How a page is built.** One file, no network request, no external resource. It contains one script and
-one stylesheet, both fixed, and a Content-Security-Policy that allows exactly those two by hash and
-nothing else. Event data is embedded as inert JSON and shown as text only; control and format
-characters (including bidirectional controls) are shown as visible escapes. Nothing is stored by the
-page. Links between pages use file names generated by the command, never text from a payload.
+one stylesheet, both fixed, and a Content-Security-Policy that allows exactly those two by hash, and
+images only as `data:` URIs (the page has one, the embedded logo); nothing else. Event data is embedded
+as inert JSON and shown as text only; control and format characters (including bidirectional controls)
+are shown as visible escapes. Nothing is stored by the page. Links between pages use file names
+generated by the command, never text from a payload.
 
 **What it does not prove.** Client name, version and session are declared by the client process: they
 are signed with the event but not authenticated. The time is this machine's clock. A valid chain does
@@ -162,7 +216,12 @@ N of M events" when it is cut, and an event too large for the answer limit is li
 (read it with the export tool). Agents whose events cannot be read get no page and are listed on the
 index as not read. An agent name outside letters, digits, `_`, `.` and `-` (1 to 64 characters) gets no
 page. Reading is done through the same bridge as the tools, so a chain of 5000 events takes several
-seconds.
+seconds. A payload whose JSON text (indented, without `_mcp`) is longer than 4000 characters is cut: it
+is shown as the start of its JSON, the agent page says how many characters were left out, and the text
+filter only searches what is shown.
+
+A page is for reading. To hand the log to someone else, use the export tool
+(`piqrypt_export_audit`).
 
 The page comes from this command, not from one of the four tools, so an assistant that only has the
 PiQrypt tools (a plain chat window, for example) cannot open it. An assistant that can run shell
@@ -178,20 +237,45 @@ changed or inserted, and that none was removed from the middle of the chain.
 **It does not prove**
 
 - **When.** The time is your machine's clock. The free edition has no third-party timestamp
-  (RFC 3161 is in the full PiQrypt edition). To anchor a date, publish the hash of your latest
-  event somewhere you do not control (a public post, a repository): it then existed at least
-  at that date.
+  (RFC 3161 is in the full PiQrypt edition). See
+  [Back up and anchor your chain](#back-up-and-anchor-your-chain); publishing the hash of your latest
+  event in public (a post, a repository) is also possible, as an option: it then existed at least at
+  that date.
 - **That the latest events are still there.** Deleting the most recent events cannot be detected
-  from the chain alone. The same published hash fixes that: if the chain you show later is
-  shorter than the hash you published, someone cut it.
+  from the chain alone. Keep the chain head as described in
+  [Back up and anchor your chain](#back-up-and-anchor-your-chain): if the chain you show later is
+  shorter than what you kept (or published), someone cut it.
 - **Who holds the keys.** A key proves continuity, not a person. To tie an agent to you, publish
   its public identity (it is in every export) in your profile or repository before you need it.
-- **That keys were not copied.** See the next section.
+- **That keys were not copied.** See [Keys](#keys-read-this-once).
 - **That the action really happened.** An event records what the assistant said it decided or
   did. It is evidence of a record, not of the world.
 
 This server gives no legal advice and makes no compliance claim. What a record is worth to an
 auditor or a court is for them to decide.
+
+## Back up and anchor your chain
+
+**Back up.** Copy the whole `~/.aiss` folder. The keys of a new agent are encrypted inside it (an
+agent from an earlier version, or one created with `PIQRYPT_UNSAFE_ALLOW_CLEAR_KEYS=1`, has
+unencrypted keys until you run `--protect`). Keep the secret that opens the keys apart from the copy:
+it is your passphrase if you set one; otherwise `--backup-secret <agent_id>` prints it (see
+[Keys](#keys-read-this-once)). Never keep the copy and the secret in the same place.
+
+**Keep the chain head elsewhere.** Deleting the most recent events cannot be detected from the chain
+alone. So keep the chain head somewhere you control and this machine's files cannot reach: another
+disk, a synced folder, a note. The chain head is five facts: the agent, its cryptographic id, the
+number of events, the hash of the latest event and the date. A report page whose chain is valid and
+fully loaded shows it in a box titled "Chain head", ready to copy:
+
+```bash
+npx -y @piqrypt/mcp-server@latest --report <agent_id>
+```
+
+If the most recent events are ever deleted, the copy will show it. A copy is not an independent
+timestamp: an independent timestamp (RFC 3161) is a feature of the full PiQrypt edition.
+
+There is no automatic anchoring command in this version: you copy the statement yourself.
 
 ## Keys: read this once
 
@@ -435,9 +519,10 @@ second can still shift a later page by one.
 ## First run
 
 If `PIQRYPT_PYTHON` does not point to a ready interpreter, the first tool call creates
-`~/.piqrypt-mcp/venv` and runs `pip install "aiss-standard[post-quantum-native]>=2.1.0,<3"`
-in it. Progress is written to stderr, the step is capped at 5 minutes, and if it fails the
-tool error shows the exact commands to run by hand. `--setup` does the same and exits.
+`~/.piqrypt-mcp/venv` and runs `pip install "aiss-standard[post-quantum-native]>=2.1.0,<3"` in it,
+then `keyring` (access to the OS keystore). Progress is written to stderr, the step is capped at 5
+minutes, and if it fails the tool error shows the exact commands to run by hand. `--setup` does the
+same and exits.
 
 ## Free edition and the full PiQrypt
 
@@ -448,18 +533,50 @@ Not included: certified exports, `.pqz` archives, third-party timestamps (RFC 31
 Vigil and TrustGate products for supervising fleets of agents. Those belong to the full
 [PiQrypt](https://piqrypt.com) edition.
 
-## Security notes
+This is a standalone MCP server that your assistant calls to record its own decisions. It is not the
+MCP bridge of the PiQrypt Python library (`pip install piqrypt[mcp]`), which records the tool calls
+made by a Python MCP client. With the default private environment, the two are independent and do
+not share a store.
 
-- No shell is used anywhere: Python is started with an argument array, the request goes in as
-  JSON on stdin and the answer comes back as JSON on stdout.
-- The Node server never reads a key; signing happens in the Python process.
-- `agent_id` becomes a folder name, so it is validated strictly.
-- The server logs no payload, key or passphrase.
-- **Versions 1.4.0 to 1.5.8 passed tool arguments to a shell** (command injection). Upgrade to
-  1.5.9 or later; use the current version.
+## Security
+
+**What this server does**
+
+- Runs on your machine.
+- Makes no network call while it signs, verifies, exports or searches. Its only network use is the
+  one-time installation of the Python environment (first use, or `--setup`). Fetching the package
+  itself with `npx` is separate.
+- Uses no shell: Python is started with an argument array, the request goes in as JSON on stdin and
+  the answer comes back as JSON on stdout.
+- Never reads a key in the Node process: signing happens in the Python process.
+- Validates `agent_id` strictly, because it becomes a folder name.
+- Logs no payload, key or passphrase.
+- Encrypts new agent keys at rest (see [Keys](#keys-read-this-once)).
+- Builds report pages under a strict policy (see [Report](#report-see-your-log-as-a-page)).
+
+**What it does not do**
+
+- It does not protect against another program running under the same operating-system account, which
+  can ask the keystore for the secret as the server does.
+- It does not authenticate the client name, version or session: the client process declares them.
+- It gives no independent timestamp.
+- It does not prove that the recorded actions happened.
+- It makes no claim of conformity with any standard or regulation.
+
+**Versions 1.4.0 to 1.5.8 passed tool arguments to a shell** (command injection). Upgrade to 1.5.9
+or later; use the current version.
+
+The MCP SDK that this server depends on also brings HTTP server code, which this stdio server does
+not use.
+
+To report a vulnerability, see [SECURITY.md](SECURITY.md).
 
 ## Troubleshooting
 
+- **The tools do not appear in the client:** quit the client completely (also from the system tray
+  or the menu bar) and open it again. Check that `node --version` prints a version number, then run
+  `npx -y @piqrypt/mcp-server@latest --setup` in a terminal and read the messages. If your settings
+  file already listed other servers, check its commas and braces: a missing one is a common cause.
 - **First call is slow or fails:** run `npx -y @piqrypt/mcp-server@latest --setup` and read the
   messages. It prints the commands to run by hand if the automatic step cannot work.
 - **The client takes a minute to show the tools, or reports a certificate error:** see the
@@ -477,3 +594,5 @@ Vigil and TrustGate products for supervising fleets of agents. Those belong to t
 ## License
 
 MIT, see [LICENSE](LICENSE). Engine: [aiss-standard](https://github.com/PiQrypt/aiss-standard), MIT.
+
+Designed and directed by Frédéric Destrez (PiQrypt). Written with the help of an AI coding assistant. Every release is tested and reviewed by a human before publication.
