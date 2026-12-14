@@ -519,6 +519,8 @@ standard input and output are both interactive terminals), deal with that secret
   the command line or the environment. The command first checks that it opens the agent's keys, and
   only then stores it in this machine's keystore. If anything fails, the agent is left as it was.
 
+**Do not delete keystore entries by hand without a copy of the secret.** On Windows, Credential Manager lists the secrets as `<folder>:<number>@piqrypt-mcp-server`, where `<folder>` is the name of the agent's folder under `~/.aiss/agents` (the `agent_id` itself, except for an `agent_id` that contains a dot), plus one entry named only `piqrypt-mcp-server`: it holds the secret stored most recently, and it looks like a leftover but is not. If you delete an entry, that agent can no longer sign (its chain can still be verified) until you run `--restore-secret` with the copy made by `--backup-secret`. Without that copy, create a new `agent_id`.
+
 To use the environment secret instead of the keystore, set `PIQRYPT_KEY_PASSPHRASE` **before the
 agent is created**, in the `env` block of the client configuration:
 
