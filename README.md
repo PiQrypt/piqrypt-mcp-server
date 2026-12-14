@@ -128,6 +128,10 @@ Change one character of event 1 afterwards, and the same check answers `valid: f
 the event that fails. (Illustrative values, answers abridged. A real answer also carries the full
 signed event, unless `compact` is `true`.)
 
+![Animation in three steps. First, a report page shows a valid chain of two events. Second, one character of event 1 is changed in the stored file. Third, the same page shows the chain as invalid: the signature no longer matches the text.](https://raw.githubusercontent.com/PiQrypt/piqrypt-mcp-server/main/docs/demo-falsification.gif)
+
+*Real report pages, made by `--report` for a demo agent. The middle image shows the edit made to the stored file.*
+
 **Six months later:** ask "what did `deploy-bot` do in December?". The assistant searches the log,
 verifies it, and you can export it as a file for a client, a colleague or an auditor.
 
@@ -590,6 +594,10 @@ To report a vulnerability, see [SECURITY.md](SECURITY.md).
   Secret Service provider, or, knowing the risk, set `PIQRYPT_UNSAFE_ALLOW_CLEAR_KEYS=1`.
 - **"protected by the keystore of the machine where they were created":** the secret is not in
   this machine's keystore (another machine, another account, or the entry was deleted).
+
+## Feedback
+
+If this server is useful to you, a star on the [GitHub repository](https://github.com/PiQrypt/piqrypt-mcp-server) helps other people find it. Questions and bug reports are welcome as [issues](https://github.com/PiQrypt/piqrypt-mcp-server/issues). For a security problem, read [SECURITY.md](SECURITY.md) and do not open a public issue.
 
 ## License
 
