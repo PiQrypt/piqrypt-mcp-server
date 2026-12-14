@@ -13,6 +13,8 @@ Your assistant decides things and does things. A chat history can be edited or d
 
 Recording is explicit. The assistant signs an event when your instructions tell it to (see [Make your assistant use it](#make-your-assistant-use-it)). The server does not watch everything the assistant does.
 
+**Tested with** Claude (desktop app), Claude Code and Mistral Vibe CLI, on Windows. Any other client that starts local MCP servers over stdio should work, but has not been tested.
+
 **Jump to:** [Demo](#see-it-in-30-seconds) · [Quick start](#quick-start-three-steps) · [Back up and anchor your chain](#back-up-and-anchor-your-chain) · [Tools](#tools) · [Keys](#keys-read-this-once) · [Report](#report-see-your-log-as-a-page) · [Security](#security) · [Troubleshooting](#troubleshooting)
 
 ---
@@ -43,6 +45,12 @@ signed event, unless `compact` is `true`.)
 verifies it, and you can export it as a file for a client, a colleague or an auditor.
 
 **Try it yourself.** Once the server is installed (next section) and your assistant has signed two events for an agent called `deploy-bot`, open the file `~/.aiss/agents/deploy-bot/events/plain/<year>-<month>.json` (on Windows, the folder `%USERPROFILE%\.aiss\agents\deploy-bot\events\plain\`; the file name is the year and month of the events, for example `2026-12.json`). Change one character in the text of event 1 and save the file. Ask the assistant to verify the chain: the answer is `valid: false` and names the first event that fails (its `index` counts from 0, so event 1 is index 0). Change the character back and the answer is `valid: true` again. Do this on a demo agent only.
+
+## Tested clients
+
+This server runs on your machine and does not depend on any model or vendor. It was tested on Windows with version 1.8.0 in these clients: Claude (desktop app), Claude Code, Mistral Vibe CLI. Any other client that starts local MCP servers over stdio should work with the same command, but has not been tested. Clients that only accept a remote server URL cannot use this server: it has no network transport, because your keys stay on your machine.
+
+Product names are used only to say what was tested. No affiliation or endorsement.
 
 ## Quick start: three steps
 
@@ -95,6 +103,20 @@ args = ["-y", "@piqrypt/mcp-server@latest"]
 ```
 
 **Use `@latest`.** Without a version, `npx` can keep serving an old copy from its cache.
+
+**Mistral Vibe CLI** does not read the TOML block above. It uses a list of `[[mcp_servers]]` tables in `~/.vibe/config.toml`, each with a `name` and a `transport`. This is the shape that was tested on Windows, with the direct `node` command (the section "Windows, slow networks, antivirus that inspects HTTPS" below shows how to install the server globally and find the path):
+
+```toml
+[[mcp_servers]]
+name = "piqrypt"
+transport = "stdio"
+command = "node"
+args = ['C:\Users\YOU\AppData\Roaming\npm\node_modules\@piqrypt\mcp-server\dist\index.js']
+startup_timeout_sec = 30
+tool_timeout_sec = 120
+```
+
+`command = "node"` works when `node` is on your PATH; if your client cannot find it, put the full path to `node.exe` there instead, in single quotes (`where.exe node` prints it). In `args`, use the output of `npm root -g` followed by `\@piqrypt\mcp-server\dist\index.js`. The single quotes are TOML literal strings: backslashes stay as they are. The first tool call installs the Python engine, which can take about a minute; `tool_timeout_sec = 120` leaves room for it, and `piqrypt-mcp-server --setup` does it in advance.
 
 ### 3. Sign and verify
 
@@ -617,4 +639,4 @@ If this server is useful to you, a star on the [GitHub repository](https://githu
 
 MIT, see [LICENSE](LICENSE). Engine: [aiss-standard](https://github.com/PiQrypt/aiss-standard), MIT.
 
-Designed and directed by Frédéric Destrez (PiQrypt). Written with the help of an AI coding assistant. Every release is tested and reviewed by a human before publication.
+Created, designed and maintained by Frédéric Destrez (PiQrypt). Written with the help of an AI coding assistant, under his direction. Every release is tested and reviewed by a human before publication.
