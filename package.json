@@ -42,7 +42,7 @@
         "append-only",
         "llm"
     ],
-    "author": "PiQrypt Inc.",
+    "author": "PiQrypt",
     "license": "MIT",
     "homepage": "https://github.com/PiQrypt/piqrypt-mcp-server#readme",
     "bugs": {
