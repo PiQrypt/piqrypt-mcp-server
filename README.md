@@ -582,6 +582,11 @@ or later; use the current version.
 The MCP SDK that this server depends on also brings HTTP server code, which this stdio server does
 not use.
 
+**Dependencies.** The package has two direct dependencies: the MCP SDK (`@modelcontextprotocol/sdk`)
+and `zod`. The production tree has 95 packages, most of them brought by the SDK. On 14 December 2026,
+`npm audit --omit=dev` found no known vulnerability in it. To check again, run that command in a clone
+of this repository.
+
 To report a vulnerability, see [SECURITY.md](SECURITY.md).
 
 ## Troubleshooting

@@ -1,0 +1,36 @@
+name: Publish
+
+# Runs only when a version tag such as v1.8.0 is pushed. It builds the package from the tagged
+# commit and publishes it to npm through trusted publishing (OIDC). No npm token is stored in this
+# repository, and the npm package page shows where the package was built.
+
+on:
+  push:
+    tags:
+      - "v*"
+
+jobs:
+  publish:
+    if: github.repository == 'PiQrypt/piqrypt-mcp-server'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          registry-url: "https://registry.npmjs.org"
+      - name: Use an npm version that supports trusted publishing
+        run: npm install -g "npm@^11.5.1"
+      - name: The tag must match the version in package.json
+        run: |
+          VERSION=$(node -p "require('./package.json').version")
+          if [ "$GITHUB_REF_NAME" != "v$VERSION" ]; then
+            echo "Tag $GITHUB_REF_NAME does not match package.json version $VERSION" >&2
+            exit 1
+          fi
+      - run: npm ci
+      - run: npm run build
+      - run: npm publish --access public --provenance

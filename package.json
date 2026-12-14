@@ -61,7 +61,7 @@
     },
     "repository": {
         "type": "git",
-        "url": "git+https://github.com/piqrypt/piqrypt-mcp-server.git"
+        "url": "git+https://github.com/PiQrypt/piqrypt-mcp-server.git"
     },
     "mcp": {
         "name": "piqrypt",
