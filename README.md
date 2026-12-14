@@ -11,9 +11,38 @@
 
 Your assistant decides things and does things. A chat history can be edited or deleted. This MCP server lets your assistant sign what it decides and does, one event after another, into an audit log that is chained by hash and stored on your machine. Months later, you (or anyone you hand the log to) can check that no event was changed, inserted or removed from the middle. A valid chain does not prove the time, who holds the keys, or that the latest events are all present: see [what a valid chain proves, and what it does not](#what-a-valid-chain-proves-and-what-it-does-not).
 
-**Jump to:** [Quick start](#quick-start-three-steps) · [Back up and anchor your chain](#back-up-and-anchor-your-chain) · [Keys](#keys-read-this-once) · [Tools](#tools) · [Report](#report-see-your-log-as-a-page) · [Security](#security) · [Troubleshooting](#troubleshooting)
+Recording is explicit. The assistant signs an event when your instructions tell it to (see [Make your assistant use it](#make-your-assistant-use-it)). The server does not watch everything the assistant does.
+
+**Jump to:** [Demo](#see-it-in-30-seconds) · [Quick start](#quick-start-three-steps) · [Back up and anchor your chain](#back-up-and-anchor-your-chain) · [Tools](#tools) · [Keys](#keys-read-this-once) · [Report](#report-see-your-log-as-a-page) · [Security](#security) · [Troubleshooting](#troubleshooting)
 
 ---
+
+## See it in 30 seconds
+
+> **You:** Record a decision for the agent `deploy-bot`: "Ship v2.3 to production, all tests green."
+>
+> **Assistant:** Signed. `position 1` · `event_hash 3f9a1c…e07b` · Ed25519 + ML-DSA-65
+>
+> **You:** Now record the result: "Deployed, health check OK."
+>
+> **Assistant:** Signed. `position 2`, chained to `3f9a1c…`
+>
+> **You:** Verify the chain.
+>
+> **Assistant:** `valid: true`, 2 events checked.
+
+Change one character of event 1 afterwards, and the same check answers `valid: false` and names
+the event that fails. (Illustrative values, answers abridged. A real answer also carries the full
+signed event, unless `compact` is `true`.)
+
+![Animation in three steps. First, a report page shows a valid chain of two events. Second, one character of event 1 is changed in the stored file. Third, the same page shows the chain as invalid: the signature no longer matches the text.](https://raw.githubusercontent.com/PiQrypt/piqrypt-mcp-server/main/docs/demo-falsification.gif)
+
+*Real report pages, made by `--report` for a demo agent. The middle image shows the edit made to the stored file.*
+
+**Six months later:** ask "what did `deploy-bot` do in December?". The assistant searches the log,
+verifies it, and you can export it as a file for a client, a colleague or an auditor.
+
+**Try it yourself.** Once the server is installed (next section) and your assistant has signed two events for an agent called `deploy-bot`, open the file `~/.aiss/agents/deploy-bot/events/plain/<year>-<month>.json` (on Windows, the folder `%USERPROFILE%\.aiss\agents\deploy-bot\events\plain\`; the file name is the year and month of the events, for example `2026-12.json`). Change one character in the text of event 1 and save the file. Ask the assistant to verify the chain: the answer is `valid: false` and names the first event that fails (its `index` counts from 0, so event 1 is index 0). Change the character back and the answer is `valid: true` again. Do this on a demo agent only.
 
 ## Quick start: three steps
 
@@ -79,6 +108,8 @@ Your client may ask you to allow the tool the first time it is used: allow it.
 The answer must say `valid: true`. Your keys and events are now under `~/.aiss` (the `.aiss`
 folder in your home folder).
 
+**Your keys, in short.** A new agent gets encrypted keys. The secret that opens them is kept in your system's keystore, or taken from `PIQRYPT_KEY_PASSPHRASE` if you set it. Copying the agent folder to another machine does not copy that secret, and without it nobody can sign new events for that agent, so back the secret up once: see [Keys: read this once](#keys-read-this-once).
+
 On a Linux machine with no keystore, the first signature is refused with a message that lists the
 ways out; see [Troubleshooting](#troubleshooting).
 
@@ -110,40 +141,18 @@ If the tools do not appear, see [Troubleshooting](#troubleshooting).
 To make the assistant sign by itself when it matters, see
 [Make your assistant use it](#make-your-assistant-use-it).
 
-## See it in 30 seconds
-
-> **You:** Record a decision for the agent `deploy-bot`: "Ship v2.3 to production, all tests green."
->
-> **Assistant:** Signed. `position 1` · `event_hash 3f9a1c…e07b` · Ed25519 + ML-DSA-65
->
-> **You:** Now record the result: "Deployed, health check OK."
->
-> **Assistant:** Signed. `position 2`, chained to `3f9a1c…`
->
-> **You:** Verify the chain.
->
-> **Assistant:** `valid: true`, 2 events checked.
-
-Change one character of event 1 afterwards, and the same check answers `valid: false` and names
-the event that fails. (Illustrative values, answers abridged. A real answer also carries the full
-signed event, unless `compact` is `true`.)
-
-![Animation in three steps. First, a report page shows a valid chain of two events. Second, one character of event 1 is changed in the stored file. Third, the same page shows the chain as invalid: the signature no longer matches the text.](https://raw.githubusercontent.com/PiQrypt/piqrypt-mcp-server/main/docs/demo-falsification.gif)
-
-*Real report pages, made by `--report` for a demo agent. The middle image shows the edit made to the stored file.*
-
-**Six months later:** ask "what did `deploy-bot` do in December?". The assistant searches the log,
-verifies it, and you can export it as a file for a client, a colleague or an auditor.
-
 ## Why it is different from a chat history
 
-| | Chat history | PiQrypt MCP Server |
-|---|---|---|
-| Can be edited or deleted afterwards | Yes | An edit, an insertion or a removal in the middle is detected |
-| Checkable by someone else | No | Yes, with the agent's public keys |
-| Signed | No | Ed25519 **and** ML-DSA-65 (a FIPS 204 algorithm), both required |
-| Where it lives | Usually the provider's servers | Your machine (`~/.aiss`) |
-| Account, quota, telemetry | Yes | None |
+| | Chat history | Log file or database | PiQrypt MCP Server |
+|---|---|---|---|
+| Can be edited or deleted afterwards | Yes | Yes, by anyone who can write to it | An edit, an insertion or a removal in the middle is detected |
+| Checkable by someone else | No | Only if they trust whoever kept it | Yes, with the agent's public keys |
+| Signed | No | Not by default | Ed25519 **and** ML-DSA-65 (a FIPS 204 algorithm), both required |
+| Where it lives | Usually the provider's servers | Wherever you put it | Your machine (`~/.aiss`) |
+| Account, quota, telemetry | Yes | Depends on the tool | None |
+| Effort | None | You write the logging code | One configuration entry, plus instructions for the assistant |
+
+A plain log file is enough when you trust the machine and everyone who can write to it. This server adds a check that does not depend on that trust: a change made by someone who does not hold the agent's keys is detected. It does not stop someone who does hold them, and it does not prove that the latest events are all there; see [what a valid chain proves, and what it does not](#what-a-valid-chain-proves-and-what-it-does-not).
 
 Built on the open [AISS standard](https://aiss-standard.org) (`aiss-standard`, MIT).
 
@@ -281,89 +290,6 @@ timestamp: an independent timestamp (RFC 3161) is a feature of the full PiQrypt 
 
 There is no automatic anchoring command in this version: you copy the statement yourself.
 
-## Keys: read this once
-
-Keys and events live under `~/.aiss/agents/<agent>/` (for an `agent_id` that contains a dot, the
-folder name is `x-` followed by a hash).
-
-**A new agent gets encrypted keys.** The keys are encrypted at rest with scrypt and AES-256-GCM.
-The secret that opens them comes, in this order, from:
-
-1. `PIQRYPT_KEY_PASSPHRASE`, if it is set (8 characters or more). This is the weakest choice: the
-   secret is written in your client configuration.
-2. The keystore of this machine (Windows Credential Manager, macOS Keychain, or the Secret Service
-   on Linux), through the Python package `keyring`, which the server installs in its dedicated
-   environment. The server generates a random secret and keeps it there; you never see it.
-3. Neither: the agent is **not created** and the tool returns an error naming the ways out. Set
-   `PIQRYPT_KEY_PASSPHRASE`, make a keystore available, or set
-   `PIQRYPT_UNSAFE_ALLOW_CLEAR_KEYS=1` to accept unencrypted keys. That last option is unsafe:
-   anyone who can read the key folder can sign as the agent.
-
-This protects the key files against a stolen disk, a leaked backup or a copied folder. It does not
-protect against another program running under the same operating-system account, which can ask the
-keystore for the secret as the server does. The design is aligned with common key-management
-practice; no conformity with any standard or certification is claimed.
-
-After upgrading from 1.7.0, run `piqrypt-mcp-server --setup` once (or `npx -y @piqrypt/mcp-server --setup`)
-so that `keyring` is installed in the dedicated environment; until then, a new agent is refused
-unless `PIQRYPT_KEY_PASSPHRASE` is set. At release time the keystore access was tested on Windows
-only; macOS and Linux rely on the `keyring` package and were not tested.
-
-Every stamp answer says `"key_protection"` (`encrypted` or `none`) and `"key_source"` (`env`,
-`os-keystore` or `none`), and carries a `key_warning` when the keys are unencrypted.
-
-**Agents that already exist are never changed implicitly.** An agent created by an earlier version
-with unencrypted keys keeps working and keeps its warning. To encrypt it, run once:
-
-```
-piqrypt-mcp-server --protect <agent_id>
-```
-
-(or `npx -y @piqrypt/mcp-server --protect <agent_id>` if you start the server with npx). The
-command encrypts the keys in place, checks that they open, then deletes the unencrypted file. The
-events and the chain are not touched. If it is interrupted, run it again. It cannot securely erase
-the old file: on an SSD or a journaled filesystem copies of it may remain on the disk, so for
-high-stakes use create a new `agent_id` instead. With `PIQRYPT_KEY_PASSPHRASE` set, the command uses
-it (8 characters or more); otherwise it uses the keystore.
-
-**The keys of a keystore-protected agent are tied to this machine's keystore.** Copying the folder
-elsewhere does not copy the secret. Version 1.7.0 and earlier cannot open such an agent, unless
-`PIQRYPT_KEY_PASSPHRASE` is set to the stored secret. If you go back to an earlier version, that is
-the way back, and `--backup-secret` (below) prints that secret.
-
-Two commands, **for a terminal only** (they are not MCP tools, and they refuse to run unless
-standard input and output are both interactive terminals), deal with that secret:
-
-- `piqrypt-mcp-server --backup-secret <agent_id>` (or the `npx -y @piqrypt/mcp-server` form), on
-  the machine that holds the keystore entry. You type the `agent_id` to confirm, and the secret is
-  printed once. Store it in a password manager: anyone who has it and a copy of the agent folder can
-  sign as the agent. It is never written to a file or a log.
-- `piqrypt-mcp-server --restore-secret <agent_id>`, on a machine where the agent folder was copied
-  (or after the keystore entry was lost). The secret is typed at a hidden prompt, never taken from
-  the command line or the environment. The command first checks that it opens the agent's keys, and
-  only then stores it in this machine's keystore. If anything fails, the agent is left as it was.
-
-To use the environment secret instead of the keystore, set `PIQRYPT_KEY_PASSPHRASE` **before the
-agent is created**, in the `env` block of the client configuration:
-
-```json
-{
-  "mcpServers": {
-    "piqrypt": {
-      "command": "npx",
-      "args": ["-y", "@piqrypt/mcp-server@latest"],
-      "env": { "PIQRYPT_KEY_PASSPHRASE": "a long phrase only you know" }
-    }
-  }
-}
-```
-
-It does not protect against someone who can read your client configuration, where the passphrase
-is written. The passphrase does not apply to an agent created with another source: use
-`--protect` or a new `agent_id`. It is read from the environment only, never
-from tool arguments. (The full PiQrypt command line uses a different variable,
-`PIQRYPT_PASSPHRASE`; the two are not interchangeable.)
-
 ## Tools
 
 | Tool | What it does |
@@ -451,15 +377,15 @@ point to, so a valid chain says nothing about whether its references still resol
   Giving neither is an error.
 
 Returns `valid` and `events_checked`; on failure, `first_failure` gives the index of the first
-bad event and the reason. The agent id is derived from the public keys, and the check refuses
+bad event (counted from 0) and the reason. The agent id is derived from the public keys, and the check refuses
 an identity whose keys do not produce that id. An empty list is `valid: false`; a single event
 carries a note that it proves no continuity.
 
 ### `piqrypt_export_audit`
 
 - `agent_id` (string, required)
-- `certified`, `output_format`: accepted for compatibility. The answer always has
-  `certified: false`.
+- `certified`, `output_format`: reserved. They are accepted so that older calls keep working, and
+  they change nothing: the answer always has `certified: false`.
 
 The archive (events, public keys, identity document, verification summary) is always written to
 `~/.aiss/exports/<agent>-<UTC timestamp>.json` (file mode 0600 where the platform honours it;
@@ -508,6 +434,89 @@ Each call is computed from the stored chains at that moment, so events stamped b
 shift the later pages by that many positions. To page a stable view, set `to_timestamp` on the first call (for example to the current time, in
 Unix seconds) and pass the same value on every following call; an event stamped in that same
 second can still shift a later page by one.
+
+## Keys: read this once
+
+Keys and events live under `~/.aiss/agents/<agent>/` (for an `agent_id` that contains a dot, the
+folder name is `x-` followed by a hash).
+
+**A new agent gets encrypted keys.** The keys are encrypted at rest with scrypt and AES-256-GCM.
+The secret that opens them comes, in this order, from:
+
+1. `PIQRYPT_KEY_PASSPHRASE`, if it is set (8 characters or more). This is the weakest choice: the
+   secret is written in your client configuration.
+2. The keystore of this machine (Windows Credential Manager, macOS Keychain, or the Secret Service
+   on Linux), through the Python package `keyring`, which the server installs in its dedicated
+   environment. The server generates a random secret and keeps it there; you never see it.
+3. Neither: the agent is **not created** and the tool returns an error naming the ways out. Set
+   `PIQRYPT_KEY_PASSPHRASE`, make a keystore available, or set
+   `PIQRYPT_UNSAFE_ALLOW_CLEAR_KEYS=1` to accept unencrypted keys. That last option is unsafe:
+   anyone who can read the key folder can sign as the agent.
+
+This protects the key files against a stolen disk, a leaked backup or a copied folder. It does not
+protect against another program running under the same operating-system account, which can ask the
+keystore for the secret as the server does. The design uses standard primitives (scrypt and AES-256-GCM). No
+conformity with any standard or certification is claimed.
+
+After upgrading from 1.7.0, run `piqrypt-mcp-server --setup` once (or `npx -y @piqrypt/mcp-server --setup`)
+so that `keyring` is installed in the dedicated environment; until then, a new agent is refused
+unless `PIQRYPT_KEY_PASSPHRASE` is set. At release time the keystore access was tested on Windows
+only; macOS and Linux rely on the `keyring` package and were not tested.
+
+Every stamp answer says `"key_protection"` (`encrypted` or `none`) and `"key_source"` (`env`,
+`os-keystore` or `none`), and carries a `key_warning` when the keys are unencrypted.
+
+**Agents that already exist are never changed implicitly.** An agent created by an earlier version
+with unencrypted keys keeps working and keeps its warning. To encrypt it, run once:
+
+```
+piqrypt-mcp-server --protect <agent_id>
+```
+
+(or `npx -y @piqrypt/mcp-server --protect <agent_id>` if you start the server with npx). The
+command encrypts the keys in place, checks that they open, then deletes the unencrypted file. The
+events and the chain are not touched. If it is interrupted, run it again. It cannot securely erase
+the old file: on an SSD or a journaled filesystem copies of it may remain on the disk, so for
+high-stakes use create a new `agent_id` instead. With `PIQRYPT_KEY_PASSPHRASE` set, the command uses
+it (8 characters or more); otherwise it uses the keystore.
+
+**The keys of a keystore-protected agent are tied to this machine's keystore.** Copying the folder
+elsewhere does not copy the secret. Version 1.7.0 and earlier cannot open such an agent, unless
+`PIQRYPT_KEY_PASSPHRASE` is set to the stored secret. If you go back to an earlier version, that is
+the way back, and `--backup-secret` (below) prints that secret.
+
+Two commands, **for a terminal only** (they are not MCP tools, and they refuse to run unless
+standard input and output are both interactive terminals), deal with that secret:
+
+- `piqrypt-mcp-server --backup-secret <agent_id>` (or the `npx -y @piqrypt/mcp-server` form), on
+  the machine that holds the keystore entry. You type the `agent_id` to confirm, and the secret is
+  printed once. Store it in a password manager: anyone who has it and a copy of the agent folder can
+  sign as the agent. It is never written to a file or a log.
+- `piqrypt-mcp-server --restore-secret <agent_id>`, on a machine where the agent folder was copied
+  (or after the keystore entry was lost). The secret is typed at a hidden prompt, never taken from
+  the command line or the environment. The command first checks that it opens the agent's keys, and
+  only then stores it in this machine's keystore. If anything fails, the agent is left as it was.
+
+To use the environment secret instead of the keystore, set `PIQRYPT_KEY_PASSPHRASE` **before the
+agent is created**, in the `env` block of the client configuration:
+
+```json
+{
+  "mcpServers": {
+    "piqrypt": {
+      "command": "npx",
+      "args": ["-y", "@piqrypt/mcp-server@latest"],
+      "env": { "PIQRYPT_KEY_PASSPHRASE": "a long phrase only you know" }
+    }
+  }
+}
+```
+
+It does not protect against someone who can read your client configuration, where the passphrase
+is written. The passphrase does not apply to an agent created with another source: use
+`--protect` or a new `agent_id`. It is read from the environment only, never
+from tool arguments. (The full PiQrypt command line uses a different variable,
+`PIQRYPT_PASSPHRASE`; the two are not interchangeable.)
 
 ## Environment variables
 
