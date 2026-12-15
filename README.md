@@ -601,7 +601,8 @@ not share a store.
 - It makes no claim of conformity with any standard or regulation.
 
 **Versions 1.4.0 to 1.5.8 passed tool arguments to a shell** (command injection). Upgrade to 1.5.9
-or later; use the current version.
+or later; use the current version. The published advisory is
+[GHSA-jmmc-j99h-wg9h](https://github.com/PiQrypt/piqrypt-mcp-server/security/advisories/GHSA-jmmc-j99h-wg9h).
 
 The MCP SDK that this server depends on also brings HTTP server code, which this stdio server does
 not use.
